@@ -1,0 +1,118 @@
+name: Build and release Windows packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd_x86_64
+            rust_target: x86_64-pc-windows-msvc
+            wix_arch: x64
+          - arch: arm64
+            rust_target: aarch64-pc-windows-msvc
+            wix_arch: arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Verify Rust
+        run: rustc --version --verbose
+
+      - name: Build release executable
+        run: cargo build --release --locked --target "${{ matrix.rust_target }}"
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add WixToolset.UI.wixext/5.0.2 --global
+
+      - name: Create portable ZIP and MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $exe = Resolve-Path "target\${{ matrix.rust_target }}\release\just-file-explorer.exe"
+          $portableDir = New-Item -ItemType Directory -Force -Path "dist\portable"
+          Copy-Item $exe.Path $portableDir.FullName
+          Compress-Archive -Path (Join-Path $portableDir.FullName "just-file-explorer.exe") `
+            -DestinationPath "dist\just_file_explorer_windows_portable_${{ matrix.arch }}.zip" `
+            -Force
+          Remove-Item -Recurse -Force $portableDir.FullName
+
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $packageVersion = $metadata.packages `
+            | Where-Object { $_.name -eq "just-file-explorer" } `
+            | Select-Object -First 1 -ExpandProperty version
+
+          if (-not $packageVersion) {
+            throw "Cargo package version for just-file-explorer was not found"
+          }
+
+          wix build `
+            "wix\main.wxs" `
+            -ext WixToolset.UI.wixext `
+            -arch "${{ matrix.wix_arch }}" `
+            -d "SourceDir=$((Resolve-Path 'target\${{ matrix.rust_target }}\release').Path)" `
+            -d "ProductVersion=$packageVersion" `
+            -o "dist\just_file_explorer_windows_setup_${{ matrix.arch }}.msi"
+          Remove-Item -Force "dist\*.wixpdb"
+
+      - name: Upload ${{ matrix.arch }} packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*.*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: windows-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release package names
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          test -f just_file_explorer_windows_setup_amd_x86_64.msi
+          test -f just_file_explorer_windows_portable_amd_x86_64.zip
+          test -f just_file_explorer_windows_setup_arm64.msi
+          test -f just_file_explorer_windows_portable_arm64.zip
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/just_file_explorer_windows_setup_amd_x86_64.msi
+            dist/just_file_explorer_windows_portable_amd_x86_64.zip
+            dist/just_file_explorer_windows_setup_arm64.msi
+            dist/just_file_explorer_windows_portable_arm64.zip

@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix
+  xmlns="http://wixtoolset.org/schemas/v4/wxs"
+  xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+    Name="Just File Explorer"
+    Manufacturer="DanShiriNi"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="7a0a4f86-04f1-4a1c-83f5-c0cb2d5a762d"
+    Scope="perMachine">
+
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of Just File Explorer is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="JustFileExplorerIcon" SourceFile="assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="JustFileExplorerIcon" />
+    <WixVariable Id="WixUILicenseRtf" Value="wix\LICENSE.rtf" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Just File Explorer">
+        <Component Id="MainExecutable" Guid="4cf7d51e-9b35-4be8-a27e-bd1aaf8af318">
+          <File
+            Id="MyAppExe"
+            Name="just-file-explorer.exe"
+            Source="$(var.SourceDir)\just-file-explorer.exe"
+            KeyPath="yes">
+            <Shortcut
+              Id="DesktopShortcut"
+              Directory="DesktopFolder"
+              Name="Just File Explorer"
+              WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+        <Component Id="LicenseFile" Guid="eb1f7bb7-9a3e-4fca-bef6-9ecdfdb2d3ee">
+          <File Id="LicenseText" Name="LICENSE" Source="LICENSE" KeyPath="yes" />
+        </Component>
+        <Component Id="UninstallShortcut" Guid="2f7d8f56-7f6d-4c72-8850-a17f2765725f">
+          <RegistryValue
+            Root="HKLM"
+            Key="Software\Just File Explorer"
+            Name="UninstallShortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+          <Shortcut
+            Id="UninstallApplication"
+            Name="Uninstall Just File Explorer"
+            Target="[SystemFolder]msiexec.exe"
+            Arguments="/x [ProductCode]"
+            WorkingDirectory="INSTALLFOLDER" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainFeature" Title="Just File Explorer" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="LicenseFile" />
+      <ComponentRef Id="UninstallShortcut" />
+    </Feature>
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+  </Package>
+</Wix>

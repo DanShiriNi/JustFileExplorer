@@ -1,0 +1,14 @@
+[package]
+name = "just-file-explorer"
+version = "0.0.1"
+description = "Just File Explorer"
+authors = ["DanShiriNi"]
+license = "GPL-3.0-or-later"
+edition = "2021"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+eframe = "0.37.0"
+egui_extras = { version = "0.37.0", default-features = false, features = ["svg"] }

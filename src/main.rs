@@ -110,6 +110,27 @@ impl MyApp {
         }
     }
 
+    fn show_this_computer(&mut self) {
+        self.folder = None;
+        self.entries = start_page_entries();
+        self.path_text.clear();
+        self.editing_path = false;
+        self.focus_path_input = false;
+        self.folder_icon_path = None;
+        self.folder_icon = None;
+        self.selected = None;
+        self.icon_cache.clear();
+        self.error = None;
+        self.scan_warnings.clear();
+    }
+
+    fn navigate_to(&mut self, target: NavigationTarget) {
+        match target {
+            NavigationTarget::ThisComputer => self.show_this_computer(),
+            NavigationTarget::Folder(path) => self.open_folder(path),
+        }
+    }
+
     fn refresh_folder(&mut self) {
         if let Some(folder) = self.folder.clone() {
             self.open_folder(folder);
@@ -129,11 +150,7 @@ impl MyApp {
                     let up_width = 36.0;
                     let gap = ui.spacing().item_spacing.x;
                     let path_width = (ui.available_width() - up_width - gap).max(0.0);
-                    let can_go_up = self
-                        .folder
-                        .as_ref()
-                        .and_then(|path| path.parent())
-                        .is_some();
+                    let can_go_up = self.folder.is_some();
                     if ui
                         .add_enabled(
                             can_go_up,
@@ -142,8 +159,9 @@ impl MyApp {
                         .on_hover_text("На уровень выше")
                         .clicked()
                     {
-                        if let Some(parent) = self.folder.as_ref().and_then(|path| path.parent()) {
-                            self.open_folder(parent.to_path_buf());
+                        match self.folder.as_ref().and_then(|path| path.parent()) {
+                            Some(parent) => self.open_folder(parent.to_path_buf()),
+                            None => self.show_this_computer(),
                         }
                     }
                     self.path_breadcrumb(ui, path_width);
@@ -159,10 +177,9 @@ impl MyApp {
             return;
         }
         self.folder_icon_path = Some(path.clone());
-        self.folder_icon =
-            load_shell_icon(&path).map(|image| {
-                ctx.load_texture("current-folder-icon", image, egui::TextureOptions::LINEAR)
-            });
+        self.folder_icon = load_shell_icon(&path).map(|image| {
+            ctx.load_texture("current-folder-icon", image, egui::TextureOptions::LINEAR)
+        });
     }
 
     fn commit_path_input(&mut self) {
@@ -184,7 +201,17 @@ impl MyApp {
 
     fn path_breadcrumb(&mut self, ui: &mut egui::Ui, width: f32) {
         let Some(path) = self.folder.clone() else {
-            ui.add_sized(Vec2::new(width, 26.0), egui::Label::new("Этот компьютер"));
+            let frame = egui::Frame::new()
+                .fill(Color32::from_rgb(40, 40, 40))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(65, 65, 65)))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 4));
+            frame.show(ui, |ui| {
+                ui.add_sized(
+                    Vec2::new((width - 14.0).max(0.0), 26.0),
+                    egui::Button::new("Этот компьютер").frame(false),
+                );
+            });
             return;
         };
         let segments = path_segments(&path);
@@ -199,136 +226,99 @@ impl MyApp {
             .corner_radius(4.0)
             .inner_margin(egui::Margin::symmetric(6, 4));
 
-        frame.show(ui, |ui| {
-            let inner_width = (width - 14.0).max(0.0);
-            ui.set_min_size(Vec2::new(inner_width, 26.0));
-            ui.set_max_size(Vec2::new(inner_width, 26.0));
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
-            ui.spacing_mut().interact_size.x = 24.0;
+        frame
+            .show(ui, |ui| {
+                let inner_width = (width - 14.0).max(0.0);
+                ui.set_min_size(Vec2::new(inner_width, 26.0));
+                ui.set_max_size(Vec2::new(inner_width, 26.0));
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+                ui.spacing_mut().interact_size.x = 24.0;
 
-            if self.editing_path {
-                if let Some(icon) = &self.folder_icon {
-                    ui.add_sized(
-                        Vec2::splat(26.0),
-                        egui::Image::new((icon.id(), Vec2::splat(18.0))),
-                    );
-                } else {
-                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                }
-                let response = ui.add_sized(
-                    Vec2::new(ui.available_width(), 26.0),
-                    egui::TextEdit::singleline(&mut self.path_text)
-                        .frame(egui::Frame::NONE)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .text_color(Color32::WHITE),
-                );
-                if self.focus_path_input {
-                    response.request_focus();
-                    let mut state =
-                        egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
-                    state.cursor.set_char_range(Some(
-                        egui::text::CCursorRange::select_all_str(&self.path_text),
-                    ));
-                    state.store(ui.ctx(), response.id);
-                    self.focus_path_input = false;
-                }
-                if response.lost_focus()
-                    || ui.input(|input| input.key_pressed(egui::Key::Enter))
-                {
-                    self.commit_path_input();
-                }
-                return None;
-            }
-
-            let available_width = ui.available_width();
-            let folder_icon_width = 26.0;
-            let up_button_width = 30.0;
-            let full_path_width = segment_widths.iter().sum::<f32>()
-                + separator_width * segments.len().saturating_sub(1) as f32
-                + folder_icon_width;
-            let show_up_button = full_path_width > available_width;
-            let mut first_visible = 0;
-            while show_up_button && first_visible + 1 < segments.len() {
-                let visible_width = segment_widths[first_visible..].iter().sum::<f32>()
-                    + separator_width * (segments.len() - first_visible - 1) as f32;
-                if visible_width + folder_icon_width + up_button_width <= available_width {
-                    break;
-                }
-                first_visible += 1;
-            }
-
-            let mut selected_path = None;
-            let folder_response = if let Some(icon) = &self.folder_icon {
-                ui.add_sized(
-                    Vec2::splat(folder_icon_width),
-                    egui::Image::new((icon.id(), Vec2::splat(18.0))).sense(Sense::click()),
-                )
-            } else {
-                ui.allocate_exact_size(Vec2::splat(folder_icon_width), Sense::click()).1
-            };
-            if folder_response.clicked() {
-                self.editing_path = true;
-                self.focus_path_input = true;
-                self.path_text = path.to_string_lossy().into_owned();
-            }
-
-            if show_up_button {
-                let up_button = ui.add_sized(
-                    Vec2::new(up_button_width, 26.0),
-                    egui::Button::new("<<").frame(false),
-                );
-                up_button.clone().on_hover_text("На уровень выше");
-                egui::Popup::menu(&up_button).show(|menu_ui| {
-                    for (index, ancestor) in ancestor_paths(&path).into_iter().enumerate() {
-                        menu_ui.horizontal(|row| {
-                            if let Some(image) = load_shell_icon(&ancestor) {
-                                let texture = row.ctx().load_texture(
-                                    format!("folder-menu-{index}-{}", ancestor.to_string_lossy()),
-                                    image,
-                                    egui::TextureOptions::LINEAR,
-                                );
-                                row.add_sized(
-                                    Vec2::splat(20.0),
-                                    egui::Image::new((texture.id(), Vec2::splat(16.0))),
-                                );
-                            }
-                            if row.button(folder_segment_label(&ancestor)).clicked() {
-                                selected_path = Some(ancestor);
-                            }
-                        });
+                if self.editing_path {
+                    if let Some(icon) = &self.folder_icon {
+                        ui.add_sized(
+                            Vec2::splat(26.0),
+                            egui::Image::new((icon.id(), Vec2::splat(18.0))),
+                        );
+                    } else {
+                        ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     }
-                });
-            }
-
-            for index in first_visible..segments.len() {
-                let remaining_width = ui.available_width();
-                let segment_width = segment_widths[index].min(remaining_width);
-                let response = ui.add_sized(
-                    Vec2::new(segment_width, 26.0),
-                    egui::Button::new(&segments[index].label),
-                );
-                if response.clicked() {
-                    selected_path = Some(segments[index].path.clone());
-                }
-                if index + 1 < segments.len() {
                     let response = ui.add_sized(
-                        Vec2::new(separator_width.min(ui.available_width()), 26.0),
-                        egui::Button::new("›"),
+                        Vec2::new(ui.available_width(), 26.0),
+                        egui::TextEdit::singleline(&mut self.path_text)
+                            .frame(egui::Frame::NONE)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .text_color(Color32::WHITE),
                     );
-                    egui::Popup::menu(&response).show(|menu_ui| {
-                        let children = breadcrumb_subfolders(&segments[index].path);
-                        if children.is_empty() {
-                            menu_ui.label("Папок нет");
-                            return;
+                    if self.focus_path_input {
+                        response.request_focus();
+                        let mut state =
+                            egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+                        state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::select_all_str(&self.path_text),
+                        ));
+                        state.store(ui.ctx(), response.id);
+                        self.focus_path_input = false;
+                    }
+                    if response.lost_focus()
+                        || ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        self.commit_path_input();
+                    }
+                    return None;
+                }
+
+                let available_width = ui.available_width();
+                let folder_icon_width = 26.0;
+                let up_button_width = 30.0;
+                let full_path_width = segment_widths.iter().sum::<f32>()
+                    + separator_width * segments.len().saturating_sub(1) as f32
+                    + folder_icon_width;
+                let show_up_button = full_path_width > available_width;
+                let mut first_visible = 0;
+                while show_up_button && first_visible + 1 < segments.len() {
+                    let visible_width = segment_widths[first_visible..].iter().sum::<f32>()
+                        + separator_width * (segments.len() - first_visible - 1) as f32;
+                    if visible_width + folder_icon_width + up_button_width <= available_width {
+                        break;
+                    }
+                    first_visible += 1;
+                }
+
+                let mut selected_target = None;
+                let folder_response = if let Some(icon) = &self.folder_icon {
+                    ui.add_sized(
+                        Vec2::splat(folder_icon_width),
+                        egui::Image::new((icon.id(), Vec2::splat(18.0))).sense(Sense::click()),
+                    )
+                } else {
+                    ui.allocate_exact_size(Vec2::splat(folder_icon_width), Sense::click())
+                        .1
+                };
+                if folder_response.clicked() {
+                    self.editing_path = true;
+                    self.focus_path_input = true;
+                    self.path_text = path.to_string_lossy().into_owned();
+                }
+
+                if show_up_button {
+                    let up_button = ui.add_sized(
+                        Vec2::new(up_button_width, 26.0),
+                        egui::Button::new("<<").frame(false),
+                    );
+                    up_button.clone().on_hover_text("На уровень выше");
+                    egui::Popup::menu(&up_button).show(|menu_ui| {
+                        if menu_ui.button("Этот компьютер").clicked() {
+                            selected_target = Some(NavigationTarget::ThisComputer);
                         }
-                        for (child_index, child) in children.into_iter().enumerate() {
+                        for (index, ancestor) in ancestor_paths(&path).into_iter().enumerate() {
                             menu_ui.horizontal(|row| {
-                                if let Some(image) = load_shell_icon(&child) {
+                                if let Some(image) = load_shell_icon(&ancestor) {
                                     let texture = row.ctx().load_texture(
                                         format!(
-                                            "breadcrumb-menu-{index}-{child_index}-{}",
-                                            child.to_string_lossy()
+                                            "folder-menu-{index}-{}",
+                                            ancestor.to_string_lossy()
                                         ),
                                         image,
                                         egui::TextureOptions::LINEAR,
@@ -338,27 +328,78 @@ impl MyApp {
                                         egui::Image::new((texture.id(), Vec2::splat(16.0))),
                                     );
                                 }
-                                if row.button(folder_segment_label(&child)).clicked() {
-                                    selected_path = Some(child);
+                                if row.button(folder_segment_label(&ancestor)).clicked() {
+                                    selected_target = Some(NavigationTarget::Folder(ancestor));
                                 }
                             });
                         }
                     });
                 }
-            }
 
-            let empty_space =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-            if empty_space.1.clicked() {
-                self.editing_path = true;
-                self.focus_path_input = true;
-                self.path_text = path.to_string_lossy().into_owned();
-            }
+                for index in first_visible..segments.len() {
+                    let remaining_width = ui.available_width();
+                    let segment_width = segment_widths[index].min(remaining_width);
+                    let response = ui.add_sized(
+                        Vec2::new(segment_width, 26.0),
+                        egui::Button::new(&segments[index].label),
+                    );
+                    if response.clicked() {
+                        selected_target = Some(segments[index].target.clone());
+                    }
+                    if index + 1 < segments.len() {
+                        let response = ui.add_sized(
+                            Vec2::new(separator_width.min(ui.available_width()), 26.0),
+                            egui::Button::new("›"),
+                        );
+                        egui::Popup::menu(&response).show(|menu_ui| {
+                            let children = match &segments[index].target {
+                                NavigationTarget::ThisComputer => start_page_entries()
+                                    .into_iter()
+                                    .map(|entry| entry.path)
+                                    .collect(),
+                                NavigationTarget::Folder(folder) => breadcrumb_subfolders(folder),
+                            };
+                            if children.is_empty() {
+                                menu_ui.label("Папок нет");
+                                return;
+                            }
+                            for (child_index, child) in children.into_iter().enumerate() {
+                                menu_ui.horizontal(|row| {
+                                    if let Some(image) = load_shell_icon(&child) {
+                                        let texture = row.ctx().load_texture(
+                                            format!(
+                                                "breadcrumb-menu-{index}-{child_index}-{}",
+                                                child.to_string_lossy()
+                                            ),
+                                            image,
+                                            egui::TextureOptions::LINEAR,
+                                        );
+                                        row.add_sized(
+                                            Vec2::splat(20.0),
+                                            egui::Image::new((texture.id(), Vec2::splat(16.0))),
+                                        );
+                                    }
+                                    if row.button(folder_segment_label(&child)).clicked() {
+                                        selected_target = Some(NavigationTarget::Folder(child));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
 
-            selected_path
-        })
-        .inner
-        .map(|selected| self.open_folder(selected));
+                let empty_space =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+                if empty_space.1.clicked() {
+                    self.editing_path = true;
+                    self.focus_path_input = true;
+                    self.path_text = path.to_string_lossy().into_owned();
+                }
+
+                selected_target
+            })
+            .inner
+            .map(|selected| self.navigate_to(selected));
     }
 
     fn show_mode_bar(&mut self, ui: &mut egui::Ui) {
@@ -1188,12 +1229,21 @@ fn show_drive_usage(ui: &mut egui::Ui, entry: &FileEntry) {
 
 struct PathSegment {
     label: String,
-    path: PathBuf,
+    target: NavigationTarget,
+}
+
+#[derive(Clone)]
+enum NavigationTarget {
+    ThisComputer,
+    Folder(PathBuf),
 }
 
 fn path_segments(path: &Path) -> Vec<PathSegment> {
     let mut current_path = PathBuf::new();
-    let mut segments: Vec<PathSegment> = Vec::new();
+    let mut segments = vec![PathSegment {
+        label: "Этот компьютер".to_owned(),
+        target: NavigationTarget::ThisComputer,
+    }];
 
     for component in path.components() {
         match component {
@@ -1201,18 +1251,18 @@ fn path_segments(path: &Path) -> Vec<PathSegment> {
                 current_path.push(prefix.as_os_str());
                 segments.push(PathSegment {
                     label: prefix.as_os_str().to_string_lossy().into_owned(),
-                    path: current_path.clone(),
+                    target: NavigationTarget::Folder(current_path.clone()),
                 });
             }
             Component::RootDir => {
                 current_path.push(component.as_os_str());
                 if let Some(prefix) = segments.last_mut() {
                     prefix.label.push(std::path::MAIN_SEPARATOR);
-                    prefix.path = current_path.clone();
+                    prefix.target = NavigationTarget::Folder(current_path.clone());
                 } else {
                     segments.push(PathSegment {
                         label: component.as_os_str().to_string_lossy().into_owned(),
-                        path: current_path.clone(),
+                        target: NavigationTarget::Folder(current_path.clone()),
                     });
                 }
             }
@@ -1220,30 +1270,30 @@ fn path_segments(path: &Path) -> Vec<PathSegment> {
                 current_path.push(component.as_os_str());
                 segments.push(PathSegment {
                     label: ".".to_owned(),
-                    path: current_path.clone(),
+                    target: NavigationTarget::Folder(current_path.clone()),
                 });
             }
             Component::ParentDir => {
                 current_path.push(component.as_os_str());
                 segments.push(PathSegment {
                     label: "..".to_owned(),
-                    path: current_path.clone(),
+                    target: NavigationTarget::Folder(current_path.clone()),
                 });
             }
             Component::Normal(name) => {
                 current_path.push(name);
                 segments.push(PathSegment {
                     label: name.to_string_lossy().into_owned(),
-                    path: current_path.clone(),
+                    target: NavigationTarget::Folder(current_path.clone()),
                 });
             }
         }
     }
 
-    if segments.is_empty() {
+    if segments.len() == 1 {
         segments.push(PathSegment {
             label: path.to_string_lossy().into_owned(),
-            path: path.to_path_buf(),
+            target: NavigationTarget::Folder(path.to_path_buf()),
         });
     }
     segments
@@ -1618,6 +1668,22 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_breadcrumb_starts_with_this_computer() {
+        let path = PathBuf::from("alpha").join("beta");
+        let segments = path_segments(&path);
+
+        assert_eq!(segments[0].label, "Этот компьютер");
+        assert!(matches!(
+            &segments[0].target,
+            NavigationTarget::ThisComputer
+        ));
+        assert!(matches!(
+            &segments.last().expect("folder path should have a segment").target,
+            NavigationTarget::Folder(folder) if folder == &path
+        ));
+    }
 
     #[test]
     fn folder_sizes_are_only_loaded_for_weight_mode() {

@@ -137,6 +137,14 @@ impl MyApp {
         }
     }
 
+    fn open_entry(&mut self, path: PathBuf, is_dir: bool) {
+        if is_dir {
+            self.open_folder(path);
+        } else {
+            self.error = open_file_with_default_app(&path).err();
+        }
+    }
+
     fn show_path_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("path_bar")
             .exact_size(42.0)
@@ -500,7 +508,7 @@ impl MyApp {
                         },
                     );
                     if response.double_clicked() {
-                        self.open_folder(entry.path.clone());
+                        self.open_entry(entry.path.clone(), entry.is_dir);
                         break;
                     }
                     if response.clicked() {
@@ -561,7 +569,7 @@ impl MyApp {
                                 },
                             );
                             if response.double_clicked() {
-                                self.open_folder(entry.path.clone());
+                                self.open_entry(entry.path.clone(), entry.is_dir);
                                 return;
                             }
                             if response.clicked() {
@@ -607,8 +615,8 @@ impl MyApp {
                             });
                         },
                     );
-                    if response.double_clicked() && entry.is_dir {
-                        self.open_folder(entry.path.clone());
+                    if response.double_clicked() {
+                        self.open_entry(entry.path.clone(), entry.is_dir);
                         break;
                     }
                     if response.clicked() {
@@ -666,8 +674,8 @@ impl MyApp {
                                     });
                                 },
                             );
-                            if response.double_clicked() && entry.is_dir {
-                                self.open_folder(entry.path.clone());
+                            if response.double_clicked() {
+                                self.open_entry(entry.path.clone(), entry.is_dir);
                                 return;
                             }
                             if response.clicked() {
@@ -756,8 +764,8 @@ impl MyApp {
                     (size, _) => format_size(size.unwrap_or(0)),
                 }
             ));
-            if response.double_clicked() && entry.is_dir {
-                self.open_folder(entry.path.clone());
+            if response.double_clicked() {
+                self.open_entry(entry.path.clone(), entry.is_dir);
                 return;
             }
             if response.clicked() {
@@ -766,6 +774,62 @@ impl MyApp {
         }
         ui.allocate_rect(bounds, Sense::hover());
     }
+}
+
+#[cfg(windows)]
+fn open_file_with_default_app(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+
+    let path_wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let operation = "open"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(path_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        Err(format!(
+            "Не удалось открыть файл {} (код {})",
+            path.display(),
+            result.0 as isize
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_file_with_default_app(path: &Path) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Не удалось открыть файл {}: {error}", path.display()))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn open_file_with_default_app(path: &Path) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Не удалось открыть файл {}: {error}", path.display()))
 }
 
 impl eframe::App for MyApp {

@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 use eframe::egui::{self, Color32, Rect, Sense, Vec2};
@@ -17,7 +18,45 @@ struct FileEntry {
     name: String,
     size: Option<u64>,
     total_size: Option<u64>,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
     is_dir: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SortCriterion {
+    #[default]
+    Name,
+    Created,
+    Modified,
+    Weight,
+}
+
+impl SortCriterion {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Название",
+            Self::Created => "Дата создания",
+            Self::Modified => "Дата изменения",
+            Self::Weight => "Вес",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ascending => "А–Я",
+            Self::Descending => "Я–А",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -58,6 +97,8 @@ struct MyApp {
     folder: Option<PathBuf>,
     entries: Vec<FileEntry>,
     mode: DisplayMode,
+    sort_criterion: SortCriterion,
+    sort_direction: SortDirection,
     selected: Option<PathBuf>,
     icon_cache: HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
     editing_path: bool,
@@ -75,6 +116,8 @@ impl MyApp {
             folder: None,
             entries: start_page_entries(),
             mode: DisplayMode::default(),
+            sort_criterion: SortCriterion::default(),
+            sort_direction: SortDirection::default(),
             selected: None,
             icon_cache: HashMap::new(),
             editing_path: false,
@@ -88,7 +131,9 @@ impl MyApp {
     }
 
     fn open_folder(&mut self, folder: PathBuf) {
-        match read_folder(&folder, self.mode == DisplayMode::Weight) {
+        let with_sizes =
+            self.mode == DisplayMode::Weight || self.sort_criterion == SortCriterion::Weight;
+        match read_folder(&folder, with_sizes) {
             Ok((entries, warnings)) => {
                 self.folder = Some(folder);
                 self.path_text = self
@@ -98,6 +143,7 @@ impl MyApp {
                 self.editing_path = false;
                 self.folder_icon_path = None;
                 self.entries = entries;
+                self.sort_entries();
                 self.selected = None;
                 self.icon_cache.clear();
                 self.error = None;
@@ -113,6 +159,7 @@ impl MyApp {
     fn show_this_computer(&mut self) {
         self.folder = None;
         self.entries = start_page_entries();
+        self.sort_entries();
         self.path_text.clear();
         self.editing_path = false;
         self.focus_path_input = false;
@@ -135,6 +182,27 @@ impl MyApp {
         if let Some(folder) = self.folder.clone() {
             self.open_folder(folder);
         }
+    }
+
+    fn sort_entries(&mut self) {
+        let criterion = self.sort_criterion;
+        let direction = self.sort_direction;
+        self.entries.sort_by(|left, right| {
+            let directory_order = right.is_dir.cmp(&left.is_dir);
+            if directory_order != std::cmp::Ordering::Equal {
+                return directory_order;
+            }
+            let result = match criterion {
+                SortCriterion::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+                SortCriterion::Created => compare_optional_time(left.created, right.created),
+                SortCriterion::Modified => compare_optional_time(left.modified, right.modified),
+                SortCriterion::Weight => left.size.unwrap_or(0).cmp(&right.size.unwrap_or(0)),
+            };
+            match direction {
+                SortDirection::Ascending => result,
+                SortDirection::Descending => result.reverse(),
+            }
+        });
     }
 
     fn open_entry(&mut self, path: PathBuf, is_dir: bool) {
@@ -482,6 +550,47 @@ impl MyApp {
                     if old_mode != self.mode {
                         self.icon_cache.clear();
                         self.refresh_folder();
+                    }
+
+                    ui.separator();
+                    ui.label("Сортировка:");
+                    let old_criterion = self.sort_criterion;
+                    let old_direction = self.sort_direction;
+                    egui::ComboBox::from_id_salt("sort_criterion_select")
+                        .selected_text(self.sort_criterion.label())
+                        .show_ui(ui, |ui| {
+                            for criterion in [
+                                SortCriterion::Name,
+                                SortCriterion::Created,
+                                SortCriterion::Modified,
+                                SortCriterion::Weight,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.sort_criterion,
+                                    criterion,
+                                    criterion.label(),
+                                );
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("sort_direction_select")
+                        .selected_text(self.sort_direction.label())
+                        .show_ui(ui, |ui| {
+                            for direction in [SortDirection::Ascending, SortDirection::Descending] {
+                                ui.selectable_value(
+                                    &mut self.sort_direction,
+                                    direction,
+                                    direction.label(),
+                                );
+                            }
+                        });
+                    if old_criterion != self.sort_criterion
+                        && self.sort_criterion == SortCriterion::Weight
+                    {
+                        self.refresh_folder();
+                    } else if old_criterion != self.sort_criterion
+                        || old_direction != self.sort_direction
+                    {
+                        self.sort_entries();
                     }
                 });
             });
@@ -875,8 +984,9 @@ fn default_command_working_dir(command: &str) -> Option<PathBuf> {
         return system32.filter(|path| path.is_dir());
     }
     if executable_name == "powershell" || executable_name == "powershell.exe" {
-        if let Some(powershell) =
-            system32.as_deref().map(|dir| dir.join(r"WindowsPowerShell\v1.0"))
+        if let Some(powershell) = system32
+            .as_deref()
+            .map(|dir| dir.join(r"WindowsPowerShell\v1.0"))
         {
             if powershell.is_dir() {
                 return Some(powershell);
@@ -987,8 +1097,7 @@ fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<()
     if result.0 as isize <= 32 {
         Err(format!(
             "Не удалось запустить команду {} (код {})",
-            command,
-            result.0 as isize
+            command, result.0 as isize
         ))
     } else {
         Ok(())
@@ -1316,6 +1425,8 @@ fn start_page_entries() -> Vec<FileEntry> {
                 name: format!("Диск ({drive}:)"),
                 size: space.map(|(used, _)| used),
                 total_size: space.map(|(_, total)| total),
+                created: None,
+                modified: None,
                 is_dir: true,
             })
         })
@@ -1353,6 +1464,8 @@ fn start_page_entries() -> Vec<FileEntry> {
         name: "Корневая папка".to_owned(),
         size: None,
         total_size: None,
+        created: None,
+        modified: None,
         is_dir: true,
     }]
 }
@@ -1379,13 +1492,20 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             }
         };
         let is_dir = file_type.is_dir();
+        let metadata = item.metadata().ok();
+        let created = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.created().ok());
+        let modified = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok());
         let size = if with_sizes {
             if is_dir {
                 Some(directory_size(&path, &mut warnings))
             } else {
-                match item.metadata() {
-                    Ok(metadata) => Some(metadata.len()),
-                    Err(_) => {
+                match metadata {
+                    Some(metadata) => Some(metadata.len()),
+                    None => {
                         warnings.push(path.clone());
                         None
                     }
@@ -1399,6 +1519,8 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             path,
             size,
             total_size: None,
+            created,
+            modified,
             is_dir,
         });
     }
@@ -1450,6 +1572,19 @@ fn directory_size(folder: &Path, warnings: &mut Vec<PathBuf>) -> u64 {
         total_size = total_size.saturating_add(size);
     }
     total_size
+}
+
+fn compare_optional_time(
+    left: Option<SystemTime>,
+    right: Option<SystemTime>,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 fn format_size(size: u64) -> String {
@@ -1999,6 +2134,8 @@ mod tests {
                 name: index.to_string(),
                 size: Some(size),
                 total_size: None,
+                created: None,
+                modified: None,
                 is_dir: false,
             })
             .collect::<Vec<_>>();

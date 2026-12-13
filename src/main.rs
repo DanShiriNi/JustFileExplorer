@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     time::SystemTime,
 };
 
@@ -1499,16 +1500,12 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
         let modified = metadata
             .as_ref()
             .and_then(|metadata| metadata.modified().ok());
-        let size = if with_sizes {
-            if is_dir {
-                Some(directory_size(&path, &mut warnings))
-            } else {
-                match metadata {
-                    Some(metadata) => Some(metadata.len()),
-                    None => {
-                        warnings.push(path.clone());
-                        None
-                    }
+        let size = if with_sizes && !is_dir {
+            match metadata {
+                Some(metadata) => Some(metadata.len()),
+                None => {
+                    warnings.push(path.clone());
+                    None
                 }
             }
         } else {
@@ -1523,6 +1520,48 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             modified,
             is_dir,
         });
+    }
+    if with_sizes {
+        let directories = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_dir)
+            .map(|(index, entry)| (index, entry.path.clone()))
+            .collect::<Vec<_>>();
+        let worker_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(directories.len());
+        if worker_count > 0 {
+            let next_directory = AtomicUsize::new(0);
+            let results = std::thread::scope(|scope| {
+                let workers = (0..worker_count)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut results = Vec::new();
+                            loop {
+                                let index = next_directory.fetch_add(1, Ordering::Relaxed);
+                                let Some((entry_index, path)) = directories.get(index) else {
+                                    break;
+                                };
+                                let mut directory_warnings = Vec::new();
+                                let size = directory_size(path, &mut directory_warnings);
+                                results.push((*entry_index, size, directory_warnings));
+                            }
+                            results
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                workers
+                    .into_iter()
+                    .flat_map(|worker| worker.join().expect("folder-size worker panicked"))
+                    .collect::<Vec<_>>()
+            });
+            for (entry_index, size, directory_warnings) in results {
+                entries[entry_index].size = Some(size);
+                warnings.extend(directory_warnings);
+            }
+        }
     }
     entries.sort_by(|left, right| {
         right

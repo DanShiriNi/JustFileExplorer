@@ -1,5 +1,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
 use eframe::egui::{self, Color32, Rect, Sense, Vec2};
 
 const TITLE_BAR_HEIGHT: f32 = 32.0;
@@ -7,7 +12,365 @@ const WINDOW_BUTTON_WIDTH: f32 = 32.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
 const RESIZE_CORNER_SIZE: f32 = 2.0;
 
-struct MyApp;
+struct FileEntry {
+    path: PathBuf,
+    name: String,
+    size: Option<u64>,
+    is_dir: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DisplayMode {
+    #[default]
+    List,
+    SmallIcons,
+    MediumIcons,
+    LargeIcons,
+    HugeIcons,
+    Weight,
+}
+
+impl DisplayMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::List => "Список",
+            Self::SmallIcons => "Маленькие значки",
+            Self::MediumIcons => "Средние значки",
+            Self::LargeIcons => "Большие значки",
+            Self::HugeIcons => "Огромные значки",
+            Self::Weight => "Вес элементов",
+        }
+    }
+
+    fn tile_size(self) -> Option<(f32, f32, f32)> {
+        match self {
+            Self::List | Self::Weight => None,
+            Self::SmallIcons => Some((156.0, 142.0, 48.0)),
+            Self::MediumIcons => Some((210.0, 180.0, 80.0)),
+            Self::LargeIcons => Some((270.0, 230.0, 128.0)),
+            Self::HugeIcons => Some((320.0, 300.0, 240.0)),
+        }
+    }
+}
+
+struct MyApp {
+    folder: Option<PathBuf>,
+    entries: Vec<FileEntry>,
+    mode: DisplayMode,
+    selected: Option<PathBuf>,
+    icon_cache: HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
+    error: Option<String>,
+    scan_warnings: Vec<PathBuf>,
+}
+
+impl MyApp {
+    fn new() -> Self {
+        let mut app = Self {
+            folder: None,
+            entries: Vec::new(),
+            mode: DisplayMode::default(),
+            selected: None,
+            icon_cache: HashMap::new(),
+            error: None,
+            scan_warnings: Vec::new(),
+        };
+        match std::env::current_dir() {
+            Ok(folder) => app.open_folder(folder),
+            Err(error) => app.error = Some(format!("Не удалось получить текущую папку: {error}")),
+        }
+        app
+    }
+
+    fn open_folder(&mut self, folder: PathBuf) {
+        match read_folder(&folder, self.mode == DisplayMode::Weight) {
+            Ok((entries, warnings)) => {
+                self.folder = Some(folder);
+                self.entries = entries;
+                self.selected = None;
+                self.icon_cache.clear();
+                self.error = None;
+                self.scan_warnings = warnings;
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.scan_warnings.clear();
+            }
+        }
+    }
+
+    fn refresh_folder(&mut self) {
+        if let Some(folder) = self.folder.clone() {
+            self.open_folder(folder);
+        }
+    }
+
+    fn show_path_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("path_bar")
+            .exact_size(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(30, 30, 30))
+                    .inner_margin(egui::Margin::symmetric(10, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.folder
+                                .as_ref()
+                                .and_then(|path| path.parent())
+                                .is_some(),
+                            egui::Button::new("↑"),
+                        )
+                        .on_hover_text("На уровень выше")
+                        .clicked()
+                    {
+                        if let Some(parent) = self.folder.as_ref().and_then(|path| path.parent()) {
+                            self.open_folder(parent.to_path_buf());
+                        }
+                    }
+                    if ui.button("Выбрать папку…").clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            self.open_folder(folder);
+                        }
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::Label::new(self.folder.as_deref().map_or_else(
+                            || "Папка не выбрана".to_owned(),
+                            |path| path.display().to_string(),
+                        ))
+                        .truncate()
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                    );
+                });
+            });
+    }
+
+    fn show_mode_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("display_mode")
+            .exact_size(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(30, 30, 30))
+                    .inner_margin(egui::Margin::symmetric(10, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label("Отображение:");
+                    let old_mode = self.mode;
+                    egui::ComboBox::from_id_salt("display_mode_select")
+                        .selected_text(self.mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                DisplayMode::List,
+                                DisplayMode::SmallIcons,
+                                DisplayMode::MediumIcons,
+                                DisplayMode::LargeIcons,
+                                DisplayMode::HugeIcons,
+                                DisplayMode::Weight,
+                            ] {
+                                ui.selectable_value(&mut self.mode, mode, mode.label());
+                            }
+                        });
+                    if old_mode != self.mode {
+                        self.icon_cache.clear();
+                        self.refresh_folder();
+                    }
+                });
+            });
+    }
+
+    fn show_folder_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.error {
+            ui.colored_label(Color32::LIGHT_RED, error);
+        }
+        if !self.scan_warnings.is_empty() {
+            ui.colored_label(
+                Color32::YELLOW,
+                format!(
+                    "Не удалось прочитать элементов: {}",
+                    self.scan_warnings.len()
+                ),
+            );
+        }
+
+        if self.folder.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.label("Выберите папку для просмотра");
+            });
+            return;
+        }
+
+        match self.mode {
+            DisplayMode::List => self.show_list(ui),
+            DisplayMode::Weight => self.show_weight(ui),
+            mode => self.show_icon_grid(ui, mode),
+        }
+    }
+
+    fn show_list(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for entry in &self.entries {
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+                    paint_item_background(
+                        ui,
+                        rect,
+                        &response,
+                        self.selected.as_ref() == Some(&entry.path),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 2.0))),
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                draw_item_icon(
+                                    ui,
+                                    &ctx,
+                                    &mut self.icon_cache,
+                                    &entry.path,
+                                    entry.is_dir,
+                                    20.0,
+                                    false,
+                                );
+                                ui.add_sized(
+                                    [ui.available_width(), 24.0],
+                                    egui::Label::new(&entry.name).truncate().selectable(false),
+                                );
+                            });
+                        },
+                    );
+                    if response.double_clicked() && entry.is_dir {
+                        self.open_folder(entry.path.clone());
+                        break;
+                    }
+                    if response.clicked() {
+                        self.selected = Some(entry.path.clone());
+                    }
+                }
+            });
+    }
+
+    fn show_icon_grid(&mut self, ui: &mut egui::Ui, mode: DisplayMode) {
+        let Some((tile_width, tile_height, icon_size)) = mode.tile_size() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let columns = ((ui.available_width() / tile_width).floor() as usize).max(1);
+        let rows = self.entries.len().div_ceil(columns);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, tile_height, rows, |ui, visible_rows| {
+                for row in visible_rows {
+                    ui.horizontal(|ui| {
+                        for column in 0..columns {
+                            let index = row * columns + column;
+                            if index >= self.entries.len() {
+                                break;
+                            }
+                            let entry = &self.entries[index];
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(tile_width - 8.0, tile_height - 8.0),
+                                Sense::click(),
+                            );
+                            paint_item_background(
+                                ui,
+                                rect,
+                                &response,
+                                self.selected.as_ref() == Some(&entry.path),
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(rect.shrink(8.0)),
+                                |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        draw_item_icon(
+                                            ui,
+                                            &ctx,
+                                            &mut self.icon_cache,
+                                            &entry.path,
+                                            entry.is_dir,
+                                            icon_size,
+                                            true,
+                                        );
+                                        ui.add_sized(
+                                            [ui.available_width(), 32.0],
+                                            egui::Label::new(&entry.name).truncate(),
+                                        );
+                                    });
+                                },
+                            );
+                            if response.double_clicked() && entry.is_dir {
+                                self.open_folder(entry.path.clone());
+                                return;
+                            }
+                            if response.clicked() {
+                                self.selected = Some(entry.path.clone());
+                            }
+                        }
+                    });
+                }
+            });
+    }
+
+    fn show_weight(&mut self, ui: &mut egui::Ui) {
+        let bounds = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(bounds, 0.0, Color32::from_rgb(22, 22, 22));
+        let layouts = treemap_layout(&self.entries, bounds.shrink(2.0));
+        for (index, rect) in layouts {
+            let entry = &self.entries[index];
+            let rect = rect.shrink(2.0);
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id(("weight_item", &entry.path)),
+                Sense::click(),
+            );
+            let selected = self.selected.as_ref() == Some(&entry.path);
+            let fill = if selected {
+                Color32::WHITE
+            } else if response.hovered() {
+                Color32::from_gray(115)
+            } else {
+                Color32::from_gray(82)
+            };
+            ui.painter().rect_filled(rect, 0.0, fill);
+            if rect.width() >= 48.0 && rect.height() >= 24.0 {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format_size(entry.size.unwrap_or(0)),
+                    egui::FontId::proportional(12.0),
+                    if selected {
+                        Color32::BLACK
+                    } else {
+                        Color32::WHITE
+                    },
+                );
+            }
+            response.clone().on_hover_text(format!(
+                "{} · {} · {}",
+                if entry.is_dir {
+                    "Папка"
+                } else {
+                    "Файл"
+                },
+                entry.path.display(),
+                format_size(entry.size.unwrap_or(0))
+            ));
+            if response.double_clicked() && entry.is_dir {
+                self.open_folder(entry.path.clone());
+                return;
+            }
+            if response.clicked() {
+                self.selected = Some(entry.path.clone());
+            }
+        }
+        ui.allocate_rect(bounds, Sense::hover());
+    }
+}
 
 impl eframe::App for MyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -15,14 +378,15 @@ impl eframe::App for MyApp {
         ctx.set_visuals(egui::Visuals::dark());
         self.show_title_bar(ui);
 
+        self.show_path_bar(ui);
+        self.show_mode_bar(ui);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(30, 30, 30))
-                    .stroke(egui::Stroke::NONE)
-                    // .inner_margin(24.0),
+                    .stroke(egui::Stroke::NONE), // .inner_margin(24.0),
             )
-            .show(ui, |_| {});
+            .show(ui, |ui| self.show_folder_page(ui));
 
         self.show_resize_handles(ui);
     }
@@ -82,19 +446,13 @@ impl MyApp {
             ),
             (
                 "north_east",
-                Rect::from_min_size(
-                    rect.right_top() - Vec2::new(corner_x, 0.0),
-                    corner_size,
-                ),
+                Rect::from_min_size(rect.right_top() - Vec2::new(corner_x, 0.0), corner_size),
                 egui::ResizeDirection::NorthEast,
                 egui::CursorIcon::ResizeNeSw,
             ),
             (
                 "south_west",
-                Rect::from_min_size(
-                    rect.left_bottom() - Vec2::new(0.0, corner_y),
-                    corner_size,
-                ),
+                Rect::from_min_size(rect.left_bottom() - Vec2::new(0.0, corner_y), corner_size),
                 egui::ResizeDirection::SouthWest,
                 egui::CursorIcon::ResizeNeSw,
             ),
@@ -107,11 +465,8 @@ impl MyApp {
         ];
 
         for (id, rect, direction, cursor) in handles {
-            let response = ui.interact(
-                rect,
-                egui::Id::unique(("resize_handle", id)),
-                Sense::drag(),
-            );
+            let response =
+                ui.interact(rect, egui::Id::unique(("resize_handle", id)), Sense::drag());
             if response.hovered() {
                 ui.ctx().set_cursor_icon(cursor);
             }
@@ -171,10 +526,8 @@ impl MyApp {
         height: f32,
         on_click: impl FnOnce(),
     ) {
-        let (rect, response) = ui.allocate_exact_size(
-            Vec2::new(WINDOW_BUTTON_WIDTH, height),
-            Sense::click(),
-        );
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(WINDOW_BUTTON_WIDTH, height), Sense::click());
 
         let background = if response.hovered() {
             if button == WindowButton::Close {
@@ -204,6 +557,456 @@ enum WindowButton {
     Minimize,
     Maximize,
     Close,
+}
+
+fn paint_item_background(ui: &egui::Ui, rect: Rect, response: &egui::Response, selected: bool) {
+    let fill = if selected {
+        Color32::from_rgb(70, 96, 130)
+    } else if response.hovered() {
+        Color32::from_white_alpha(18)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
+}
+
+fn draw_item_icon(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    cache: &mut HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
+    path: &Path,
+    is_dir: bool,
+    size: f32,
+    preview: bool,
+) {
+    let texture = cache
+        .entry((path.to_path_buf(), preview))
+        .or_insert_with(|| {
+            let image = if preview {
+                load_shell_thumbnail(path).or_else(|| load_shell_icon(path))
+            } else {
+                load_shell_icon(path)
+            };
+            image.map(|image| {
+                ctx.load_texture(
+                    path.display().to_string(),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+        });
+    if let Some(texture) = texture {
+        let icon_size = fit_icon_size(texture.size_vec2(), size);
+        ui.add(egui::Image::new((texture.id(), icon_size)));
+    } else {
+        paint_fallback_icon(ui, is_dir, size);
+    }
+}
+
+fn fit_icon_size(source_size: Vec2, max_size: f32) -> Vec2 {
+    let longest_side = source_size.x.max(source_size.y);
+    if longest_side <= 0.0 {
+        return Vec2::splat(max_size);
+    }
+    source_size * (max_size / longest_side)
+}
+
+fn paint_fallback_icon(ui: &mut egui::Ui, is_dir: bool, size: f32) {
+    let scale = size / 24.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if is_dir {
+        let color = Color32::from_rgb(235, 184, 70);
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                rect.min + Vec2::new(2.0, 7.0) * scale,
+                Vec2::new(20.0, 14.0) * scale,
+            ),
+            2.0 * scale,
+            color,
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                rect.min + Vec2::new(3.0, 4.0) * scale,
+                Vec2::new(9.0, 5.0) * scale,
+            ),
+            scale,
+            color,
+        );
+    } else {
+        let file_rect = Rect::from_min_size(
+            rect.min + Vec2::new(5.0, 2.0) * scale,
+            Vec2::new(14.0, 20.0) * scale,
+        );
+        ui.painter()
+            .rect_filled(file_rect, scale, Color32::from_rgb(190, 207, 228));
+        for y in [12.0, 16.0, 20.0] {
+            ui.painter().line_segment(
+                [
+                    rect.min + Vec2::new(8.0, y) * scale,
+                    rect.min + Vec2::new(16.0, y) * scale,
+                ],
+                (scale, Color32::from_rgb(105, 127, 154)),
+            );
+        }
+    }
+}
+
+fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<PathBuf>), String> {
+    let directory = std::fs::read_dir(folder)
+        .map_err(|error| format!("Не удалось прочитать папку {}: {error}", folder.display()))?;
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+    for item in directory {
+        let item = match item {
+            Ok(item) => item,
+            Err(_) => {
+                warnings.push(folder.to_path_buf());
+                continue;
+            }
+        };
+        let path = item.path();
+        let file_type = match item.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => {
+                warnings.push(path);
+                continue;
+            }
+        };
+        let is_dir = file_type.is_dir();
+        let size = if with_sizes {
+            if is_dir {
+                Some(directory_size(&path, &mut warnings))
+            } else {
+                match item.metadata() {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(_) => {
+                        warnings.push(path.clone());
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        entries.push(FileEntry {
+            name: item.file_name().to_string_lossy().into_owned(),
+            path,
+            size,
+            is_dir,
+        });
+    }
+    entries.sort_by(|left, right| {
+        right
+            .is_dir
+            .cmp(&left.is_dir)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+    Ok((entries, warnings))
+}
+
+fn directory_size(folder: &Path, warnings: &mut Vec<PathBuf>) -> u64 {
+    let directory = match std::fs::read_dir(folder) {
+        Ok(directory) => directory,
+        Err(_) => {
+            warnings.push(folder.to_path_buf());
+            return 0;
+        }
+    };
+    let mut total_size = 0_u64;
+    for item in directory {
+        let item = match item {
+            Ok(item) => item,
+            Err(_) => {
+                warnings.push(folder.to_path_buf());
+                continue;
+            }
+        };
+        let path = item.path();
+        let file_type = match item.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => {
+                warnings.push(path);
+                continue;
+            }
+        };
+        let size = if file_type.is_dir() {
+            directory_size(&path, warnings)
+        } else {
+            match item.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(_) => {
+                    warnings.push(path);
+                    continue;
+                }
+            }
+        };
+        total_size = total_size.saturating_add(size);
+    }
+    total_size
+}
+
+fn format_size(size: u64) -> String {
+    const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
+    let mut value = size as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+#[cfg(windows)]
+fn load_shell_icon(path: &Path) -> Option<egui::ColorImage> {
+    load_shell_image(path, true)
+}
+
+#[cfg(windows)]
+fn load_shell_thumbnail(path: &Path) -> Option<egui::ColorImage> {
+    load_shell_image(path, false)
+}
+
+#[cfg(windows)]
+fn load_shell_image(path: &Path, icon_only: bool) -> Option<egui::ColorImage> {
+    use std::{mem::size_of, os::windows::ffi::OsStrExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::SIZE,
+            Graphics::Gdi::{
+                DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+                BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+            },
+            System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+            UI::Shell::{
+                IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+                SIIGBF_RESIZETOFIT,
+            },
+        },
+    };
+
+    struct ComApartment(bool);
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct Bitmap(windows::Win32::Graphics::Gdi::HBITMAP);
+    impl Drop for Bitmap {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+
+    const ICON_SIZE: i32 = 256;
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _apartment = ComApartment(initialized.is_ok());
+        let wide_path = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let shell_item = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+            PCWSTR(wide_path.as_ptr()),
+            None,
+        )
+        .ok()?;
+        let size = SIZE {
+            cx: ICON_SIZE,
+            cy: ICON_SIZE,
+        };
+        let flags = if icon_only {
+            SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY
+        } else {
+            SIIGBF_RESIZETOFIT
+        };
+        let bitmap = shell_item.GetImage(size, flags).ok()?;
+        let bitmap = Bitmap(bitmap);
+        let mut bitmap_info = BITMAP::default();
+        if GetObjectW(
+            bitmap.0.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut bitmap_info as *mut BITMAP).cast()),
+        ) != size_of::<BITMAP>() as i32
+            || bitmap_info.bmWidth <= 0
+            || bitmap_info.bmHeight <= 0
+        {
+            return None;
+        }
+        let width = bitmap_info.bmWidth as usize;
+        let height = bitmap_info.bmHeight as usize;
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bitmap_info.bmWidth,
+                biHeight: -bitmap_info.bmHeight,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0_u8; width * height * 4];
+        let dc = GetDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let copied = GetDIBits(
+            dc,
+            bitmap.0,
+            0,
+            height as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = ReleaseDC(None, dc);
+        if copied == 0 {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for pixel in bgra.chunks_exact(4) {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [width, height],
+            &rgba,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn load_shell_icon(_path: &Path) -> Option<egui::ColorImage> {
+    None
+}
+
+#[cfg(not(windows))]
+fn load_shell_thumbnail(_path: &Path) -> Option<egui::ColorImage> {
+    None
+}
+
+fn treemap_layout(entries: &[FileEntry], bounds: Rect) -> Vec<(usize, Rect)> {
+    if entries.is_empty() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return Vec::new();
+    }
+    let weights: Vec<f64> = entries
+        .iter()
+        .map(|entry| entry.size.unwrap_or(1).max(1) as f64)
+        .collect();
+    let mut remaining_weight: f64 = weights.iter().sum();
+    let mut remaining = bounds;
+    let mut layouts = Vec::with_capacity(entries.len());
+    let mut row = Vec::new();
+    let mut row_weight = 0.0;
+    let mut index = 0;
+    while index < entries.len() {
+        let short_side = remaining.width().min(remaining.height()) as f64;
+        let candidate_weight = weights[index];
+        if row.is_empty()
+            || worst_row(&row, &weights, row_weight + candidate_weight, short_side)
+                <= worst_row(&row, &weights, row_weight, short_side)
+        {
+            row.push(index);
+            row_weight += candidate_weight;
+            index += 1;
+        } else {
+            place_row(
+                &mut layouts,
+                &row,
+                &weights,
+                row_weight,
+                &mut remaining_weight,
+                &mut remaining,
+            );
+            row.clear();
+            row_weight = 0.0;
+        }
+    }
+    if !row.is_empty() {
+        place_row(
+            &mut layouts,
+            &row,
+            &weights,
+            row_weight,
+            &mut remaining_weight,
+            &mut remaining,
+        );
+    }
+    layouts
+}
+
+fn worst_row(row: &[usize], weights: &[f64], row_weight: f64, short_side: f64) -> f64 {
+    if row.is_empty() || row_weight <= 0.0 || short_side <= 0.0 {
+        return f64::INFINITY;
+    }
+    let min_weight = row
+        .iter()
+        .map(|&index| weights[index])
+        .fold(f64::INFINITY, f64::min);
+    let max_weight = row.iter().map(|&index| weights[index]).fold(0.0, f64::max);
+    let side_squared = short_side * short_side;
+    (side_squared * max_weight / (row_weight * row_weight))
+        .max((row_weight * row_weight) / (side_squared * min_weight))
+}
+
+fn place_row(
+    layouts: &mut Vec<(usize, Rect)>,
+    row: &[usize],
+    weights: &[f64],
+    row_weight: f64,
+    remaining_weight: &mut f64,
+    remaining: &mut Rect,
+) {
+    let area = remaining.area() as f64 * row_weight / *remaining_weight;
+    if remaining.width() >= remaining.height() {
+        let strip_width = (area / remaining.height() as f64) as f32;
+        let mut y = remaining.top();
+        for &index in row {
+            let height = (remaining.height() as f64 * weights[index] / row_weight) as f32;
+            let bottom = if Some(index) == row.last().copied() {
+                remaining.bottom()
+            } else {
+                (y + height).min(remaining.bottom())
+            };
+            layouts.push((
+                index,
+                Rect::from_min_max(
+                    egui::pos2(remaining.left(), y),
+                    egui::pos2(remaining.left() + strip_width, bottom),
+                ),
+            ));
+            y = bottom;
+        }
+        remaining.min.x += strip_width.min(remaining.width());
+    } else {
+        let strip_height = (area / remaining.width() as f64) as f32;
+        let mut x = remaining.left();
+        for &index in row {
+            let width = (remaining.width() as f64 * weights[index] / row_weight) as f32;
+            let right = if Some(index) == row.last().copied() {
+                remaining.right()
+            } else {
+                (x + width).min(remaining.right())
+            };
+            layouts.push((
+                index,
+                Rect::from_min_max(
+                    egui::pos2(x, remaining.top()),
+                    egui::pos2(right, remaining.top() + strip_height),
+                ),
+            ));
+            x = right;
+        }
+        remaining.min.y += strip_height.min(remaining.height());
+    }
+    *remaining_weight -= row_weight;
 }
 
 fn paint_window_icon(ui: &egui::Ui, rect: Rect, button: WindowButton) {
@@ -258,7 +1061,85 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|creation_context| {
             egui_extras::install_image_loaders(&creation_context.egui_ctx);
-            Ok(Box::new(MyApp))
+            Ok(Box::new(MyApp::new()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_sizes_are_only_loaded_for_weight_mode() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after UNIX epoch")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "eframe-file-manager-{}-{unique}",
+            std::process::id()
+        ));
+        let nested = folder.join("nested");
+        std::fs::create_dir_all(&nested).expect("temporary folder should be created");
+        std::fs::write(folder.join("file.txt"), b"hello").expect("test file should be created");
+        std::fs::write(nested.join("nested.txt"), b"hi").expect("nested file should be created");
+
+        let (entries, warnings) =
+            read_folder(&folder, false).expect("temporary folder should be readable");
+        assert!(warnings.is_empty());
+        assert!(entries.iter().all(|entry| entry.size.is_none()));
+
+        let (entries, warnings) =
+            read_folder(&folder, true).expect("temporary folder should be readable");
+        assert!(warnings.is_empty());
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.name == "file.txt")
+                .and_then(|entry| entry.size),
+            Some(5)
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.name == "nested")
+                .and_then(|entry| entry.size),
+            Some(2)
+        );
+
+        std::fs::remove_dir_all(folder).expect("temporary folder should be removed");
+    }
+
+    #[test]
+    fn treemap_layout_covers_available_area() {
+        let entries = [100, 50, 20]
+            .into_iter()
+            .enumerate()
+            .map(|(index, size)| FileEntry {
+                path: PathBuf::from(index.to_string()),
+                name: index.to_string(),
+                size: Some(size),
+                is_dir: false,
+            })
+            .collect::<Vec<_>>();
+        let bounds = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(500.0, 300.0));
+        let layouts = treemap_layout(&entries, bounds);
+        assert_eq!(layouts.len(), entries.len());
+        let area: f32 = layouts.iter().map(|(_, rect)| rect.area()).sum();
+        assert!((area - bounds.area()).abs() < 1.0);
+        assert!(layouts.iter().all(|(_, rect)| bounds.contains_rect(*rect)));
+    }
+
+    #[test]
+    fn icon_size_preserves_source_aspect_ratio() {
+        assert_eq!(
+            fit_icon_size(Vec2::new(256.0, 128.0), 48.0),
+            Vec2::new(48.0, 24.0)
+        );
+        assert_eq!(
+            fit_icon_size(Vec2::new(128.0, 256.0), 48.0),
+            Vec2::new(24.0, 48.0)
+        );
+    }
 }

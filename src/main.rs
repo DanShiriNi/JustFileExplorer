@@ -9,6 +9,8 @@ use std::{
 
 use eframe::egui::{self, Color32, Rect, Sense, Vec2};
 
+mod context_menu;
+
 const TITLE_BAR_HEIGHT: f32 = 32.0;
 const WINDOW_BUTTON_WIDTH: f32 = 32.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
@@ -101,6 +103,9 @@ struct MyApp {
     sort_criterion: SortCriterion,
     sort_direction: SortDirection,
     selected: Option<PathBuf>,
+    rename_target: Option<PathBuf>,
+    rename_name: String,
+    rename_focus_pending: bool,
     icon_cache: HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
     editing_path: bool,
     focus_path_input: bool,
@@ -120,6 +125,9 @@ impl MyApp {
             sort_criterion: SortCriterion::default(),
             sort_direction: SortDirection::default(),
             selected: None,
+            rename_target: None,
+            rename_name: String::new(),
+            rename_focus_pending: false,
             icon_cache: HashMap::new(),
             editing_path: false,
             focus_path_input: false,
@@ -146,6 +154,8 @@ impl MyApp {
                 self.entries = entries;
                 self.sort_entries();
                 self.selected = None;
+                self.rename_target = None;
+                self.rename_focus_pending = false;
                 self.icon_cache.clear();
                 self.error = None;
                 self.scan_warnings = warnings;
@@ -167,6 +177,8 @@ impl MyApp {
         self.folder_icon_path = None;
         self.folder_icon = None;
         self.selected = None;
+        self.rename_target = None;
+        self.rename_focus_pending = false;
         self.icon_cache.clear();
         self.error = None;
         self.scan_warnings.clear();
@@ -182,6 +194,133 @@ impl MyApp {
     fn refresh_folder(&mut self) {
         if let Some(folder) = self.folder.clone() {
             self.open_folder(folder);
+        }
+    }
+
+    fn set_display_mode(&mut self, mode: DisplayMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.icon_cache.clear();
+        self.refresh_folder();
+    }
+
+    fn show_item_context_menu(&mut self, path: PathBuf) {
+        match context_menu::show_item(&path) {
+            Ok(action) => self.handle_context_menu_action(action, Some(path)),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn show_folder_background_context_menu(&mut self, path: PathBuf) {
+        match context_menu::show_folder_background(&path) {
+            Ok(action) => self.handle_context_menu_action(action, None),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn handle_context_menu_action(
+        &mut self,
+        action: Option<context_menu::Action>,
+        path: Option<PathBuf>,
+    ) {
+        self.error = None;
+        match action {
+            Some(context_menu::Action::Rename) => {
+                if let Some(path) = path {
+                    let Some(file_name) = path.file_name() else {
+                        return;
+                    };
+                    if path.parent().is_none() {
+                        return;
+                    }
+                    self.rename_name = file_name.to_string_lossy().into_owned();
+                    self.rename_target = Some(path);
+                    self.rename_focus_pending = true;
+                }
+            }
+            Some(context_menu::Action::SetView(mode)) => {
+                let mode = match mode {
+                    context_menu::ViewMode::List => DisplayMode::List,
+                    context_menu::ViewMode::SmallIcons => DisplayMode::SmallIcons,
+                    context_menu::ViewMode::MediumIcons => DisplayMode::MediumIcons,
+                    context_menu::ViewMode::LargeIcons => DisplayMode::LargeIcons,
+                    context_menu::ViewMode::HugeIcons => DisplayMode::HugeIcons,
+                };
+                self.set_display_mode(mode);
+            }
+            Some(context_menu::Action::Refresh) => {
+                if self.folder.is_some() {
+                    self.refresh_folder();
+                } else {
+                    self.show_this_computer();
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn rename_selected_item(&mut self) {
+        let Some(source) = self.rename_target.clone() else {
+            return;
+        };
+        let name = self.rename_name.as_str();
+        let mut components = Path::new(name).components();
+        if name.trim().is_empty()
+            || !matches!(components.next(), Some(Component::Normal(_)))
+            || components.next().is_some()
+        {
+            self.error = Some(String::from("Введите корректное имя без пути."));
+            return;
+        }
+        let Some(parent) = source.parent() else {
+            self.error = Some(String::from("Не удалось определить папку элемента."));
+            return;
+        };
+        let destination = parent.join(name);
+        if source == destination {
+            self.rename_target = None;
+            self.rename_focus_pending = false;
+            self.error = None;
+            return;
+        }
+        match std::fs::symlink_metadata(&destination) {
+            Ok(_) => {
+                self.error = Some(String::from(
+                    "Файл или папка с таким именем уже существует.",
+                ));
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.error = Some(format!("Не удалось проверить новое имя: {error}"));
+                return;
+            }
+        }
+        if let Err(error) = std::fs::rename(&source, &destination) {
+            self.error = Some(format!("Не удалось переименовать элемент: {error}"));
+            return;
+        }
+
+        self.rename_target = None;
+        self.rename_focus_pending = false;
+        self.error = None;
+        if let Some(folder) = self.folder.clone() {
+            self.open_folder(folder);
+            if self.entries.iter().any(|entry| entry.path == destination) {
+                self.selected = Some(destination);
+            }
+        }
+    }
+
+    fn finish_rename_input(&mut self, confirm: bool, cancel: bool) {
+        if cancel {
+            self.rename_target = None;
+            self.rename_focus_pending = false;
+            self.error = None;
+        } else if confirm {
+            self.rename_selected_item();
         }
     }
 
@@ -611,7 +750,12 @@ impl MyApp {
             );
         }
 
-        if self.folder.is_none() {
+        let background_response = ui.interact(
+            ui.available_rect_before_wrap(),
+            ui.make_persistent_id("folder_page_background"),
+            Sense::click(),
+        );
+        let item_context_menu_opened = if self.folder.is_none() {
             match self.mode {
                 DisplayMode::List => self.show_drive_list(ui),
                 DisplayMode::Weight => self.show_weight(ui),
@@ -623,11 +767,22 @@ impl MyApp {
                 DisplayMode::Weight => self.show_weight(ui),
                 mode => self.show_icon_grid(ui, mode),
             }
+        };
+        if !item_context_menu_opened && background_response.secondary_clicked() {
+            let background = self
+                .folder
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+            self.show_folder_background_context_menu(background);
         }
     }
 
-    fn show_drive_list(&mut self, ui: &mut egui::Ui) {
+    fn show_drive_list(&mut self, ui: &mut egui::Ui) -> bool {
         let ctx = ui.ctx().clone();
+        let mut context_menu_request = None;
+        let rename_target = self.rename_target.clone();
+        let mut confirm_rename = false;
+        let mut cancel_rename = false;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -654,29 +809,51 @@ impl MyApp {
                                     false,
                                 );
                                 ui.vertical(|ui| {
-                                    ui.label(&entry.name);
+                                    let (confirm, cancel) = show_entry_name(
+                                        ui,
+                                        &entry.path,
+                                        &entry.name,
+                                        rename_target.as_ref(),
+                                        &mut self.rename_name,
+                                        &mut self.rename_focus_pending,
+                                        [ui.available_width(), 22.0],
+                                    );
+                                    confirm_rename |= confirm;
+                                    cancel_rename |= cancel;
                                     show_drive_usage(ui, entry);
                                 });
                             });
                         },
                     );
-                    if response.double_clicked() {
+                    if response.secondary_clicked() {
+                        self.selected = Some(entry.path.clone());
+                        context_menu_request = Some(entry.path.clone());
+                    } else if response.double_clicked() {
                         self.open_entry(entry.path.clone(), entry.is_dir);
                         break;
-                    }
-                    if response.clicked() {
+                    } else if response.clicked() {
                         self.selected = Some(entry.path.clone());
                     }
                 }
             });
+        self.finish_rename_input(confirm_rename, cancel_rename);
+        let menu_opened = context_menu_request.is_some();
+        if let Some(path) = context_menu_request {
+            self.show_item_context_menu(path);
+        }
+        menu_opened
     }
 
-    fn show_drive_grid(&mut self, ui: &mut egui::Ui, mode: DisplayMode) {
+    fn show_drive_grid(&mut self, ui: &mut egui::Ui, mode: DisplayMode) -> bool {
         let Some((tile_width, tile_height, preferred_icon_size)) = mode.tile_size() else {
-            return;
+            return false;
         };
         let icon_size = preferred_icon_size.min(tile_height - 90.0);
         let ctx = ui.ctx().clone();
+        let mut context_menu_request = None;
+        let rename_target = self.rename_target.clone();
+        let mut confirm_rename = false;
+        let mut cancel_rename = false;
         let columns = ((ui.available_width() / tile_width).floor() as usize).max(1);
         let rows = self.entries.len().div_ceil(columns);
         egui::ScrollArea::vertical()
@@ -713,29 +890,48 @@ impl MyApp {
                                             icon_size,
                                             true,
                                         );
-                                        ui.add_sized(
+                                        let (confirm, cancel) = show_entry_name(
+                                            ui,
+                                            &entry.path,
+                                            &entry.name,
+                                            rename_target.as_ref(),
+                                            &mut self.rename_name,
+                                            &mut self.rename_focus_pending,
                                             [ui.available_width(), 28.0],
-                                            egui::Label::new(&entry.name).truncate(),
                                         );
+                                        confirm_rename |= confirm;
+                                        cancel_rename |= cancel;
                                         show_drive_usage(ui, entry);
                                     });
                                 },
                             );
-                            if response.double_clicked() {
+                            if response.secondary_clicked() {
+                                self.selected = Some(entry.path.clone());
+                                context_menu_request = Some(entry.path.clone());
+                            } else if response.double_clicked() {
                                 self.open_entry(entry.path.clone(), entry.is_dir);
                                 return;
-                            }
-                            if response.clicked() {
+                            } else if response.clicked() {
                                 self.selected = Some(entry.path.clone());
                             }
                         }
                     });
                 }
             });
+        self.finish_rename_input(confirm_rename, cancel_rename);
+        let menu_opened = context_menu_request.is_some();
+        if let Some(path) = context_menu_request {
+            self.show_item_context_menu(path);
+        }
+        menu_opened
     }
 
-    fn show_list(&mut self, ui: &mut egui::Ui) {
+    fn show_list(&mut self, ui: &mut egui::Ui) -> bool {
         let ctx = ui.ctx().clone();
+        let mut context_menu_request = None;
+        let rename_target = self.rename_target.clone();
+        let mut confirm_rename = false;
+        let mut cancel_rename = false;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -761,29 +957,48 @@ impl MyApp {
                                     20.0,
                                     false,
                                 );
-                                ui.add_sized(
+                                let (confirm, cancel) = show_entry_name(
+                                    ui,
+                                    &entry.path,
+                                    &entry.name,
+                                    rename_target.as_ref(),
+                                    &mut self.rename_name,
+                                    &mut self.rename_focus_pending,
                                     [ui.available_width(), 24.0],
-                                    egui::Label::new(&entry.name).truncate().selectable(false),
                                 );
+                                confirm_rename |= confirm;
+                                cancel_rename |= cancel;
                             });
                         },
                     );
-                    if response.double_clicked() {
+                    if response.secondary_clicked() {
+                        self.selected = Some(entry.path.clone());
+                        context_menu_request = Some(entry.path.clone());
+                    } else if response.double_clicked() {
                         self.open_entry(entry.path.clone(), entry.is_dir);
                         break;
-                    }
-                    if response.clicked() {
+                    } else if response.clicked() {
                         self.selected = Some(entry.path.clone());
                     }
                 }
             });
+        self.finish_rename_input(confirm_rename, cancel_rename);
+        let menu_opened = context_menu_request.is_some();
+        if let Some(path) = context_menu_request {
+            self.show_item_context_menu(path);
+        }
+        menu_opened
     }
 
-    fn show_icon_grid(&mut self, ui: &mut egui::Ui, mode: DisplayMode) {
+    fn show_icon_grid(&mut self, ui: &mut egui::Ui, mode: DisplayMode) -> bool {
         let Some((tile_width, tile_height, icon_size)) = mode.tile_size() else {
-            return;
+            return false;
         };
         let ctx = ui.ctx().clone();
+        let mut context_menu_request = None;
+        let rename_target = self.rename_target.clone();
+        let mut confirm_rename = false;
+        let mut cancel_rename = false;
         let columns = ((ui.available_width() / tile_width).floor() as usize).max(1);
         let rows = self.entries.len().div_ceil(columns);
         egui::ScrollArea::vertical()
@@ -820,34 +1035,54 @@ impl MyApp {
                                             icon_size,
                                             true,
                                         );
-                                        ui.add_sized(
+                                        let (confirm, cancel) = show_entry_name(
+                                            ui,
+                                            &entry.path,
+                                            &entry.name,
+                                            rename_target.as_ref(),
+                                            &mut self.rename_name,
+                                            &mut self.rename_focus_pending,
                                             [ui.available_width(), 32.0],
-                                            egui::Label::new(&entry.name).truncate(),
                                         );
+                                        confirm_rename |= confirm;
+                                        cancel_rename |= cancel;
                                     });
                                 },
                             );
-                            if response.double_clicked() {
+                            if response.secondary_clicked() {
+                                self.selected = Some(entry.path.clone());
+                                context_menu_request = Some(entry.path.clone());
+                            } else if response.double_clicked() {
                                 self.open_entry(entry.path.clone(), entry.is_dir);
                                 return;
-                            }
-                            if response.clicked() {
+                            } else if response.clicked() {
                                 self.selected = Some(entry.path.clone());
                             }
                         }
                     });
                 }
             });
+        self.finish_rename_input(confirm_rename, cancel_rename);
+        let menu_opened = context_menu_request.is_some();
+        if let Some(path) = context_menu_request {
+            self.show_item_context_menu(path);
+        }
+        menu_opened
     }
 
-    fn show_weight(&mut self, ui: &mut egui::Ui) {
+    fn show_weight(&mut self, ui: &mut egui::Ui) -> bool {
         let bounds = ui.available_rect_before_wrap();
+        let mut context_menu_request = None;
+        let rename_target = self.rename_target.clone();
+        let mut confirm_rename = false;
+        let mut cancel_rename = false;
         ui.painter()
             .rect_filled(bounds, 0.0, Color32::from_rgb(22, 22, 22));
         let layouts = treemap_layout(&self.entries, bounds.shrink(2.0));
         for (index, rect) in layouts {
             let entry = &self.entries[index];
             let rect = rect.shrink(2.0);
+            let is_renaming = rename_target.as_ref() == Some(&entry.path);
             let response = ui.interact(
                 rect,
                 ui.make_persistent_id(("weight_item", &entry.path)),
@@ -884,7 +1119,7 @@ impl MyApp {
                     );
                 }
             }
-            if rect.width() >= 48.0 && rect.height() >= 24.0 {
+            if !is_renaming && rect.width() >= 48.0 && rect.height() >= 24.0 {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -902,6 +1137,32 @@ impl MyApp {
                     },
                 );
             }
+            if is_renaming {
+                let (confirm, cancel) = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        ui.set_clip_rect(bounds);
+                        show_entry_name(
+                            ui,
+                            &entry.path,
+                            &entry.name,
+                            rename_target.as_ref(),
+                            &mut self.rename_name,
+                            &mut self.rename_focus_pending,
+                            [rect.width().max(80.0), 26.0],
+                        )
+                    })
+                    .inner;
+                confirm_rename |= confirm;
+                cancel_rename |= cancel;
+            } else if rect.width() >= 70.0 && rect.height() >= 42.0 {
+                ui.painter().text(
+                    rect.center_top() + Vec2::new(0.0, 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    &entry.name,
+                    egui::FontId::proportional(11.0),
+                    Color32::WHITE,
+                );
+            }
             response.clone().on_hover_text(format!(
                 "{} · {} · {}",
                 if entry.is_dir {
@@ -917,16 +1178,60 @@ impl MyApp {
                     (size, _) => format_size(size.unwrap_or(0)),
                 }
             ));
-            if response.double_clicked() {
+            if response.secondary_clicked() {
+                self.selected = Some(entry.path.clone());
+                context_menu_request = Some(entry.path.clone());
+            } else if response.double_clicked() {
                 self.open_entry(entry.path.clone(), entry.is_dir);
-                return;
-            }
-            if response.clicked() {
+                return false;
+            } else if response.clicked() {
                 self.selected = Some(entry.path.clone());
             }
         }
         ui.allocate_rect(bounds, Sense::hover());
+        self.finish_rename_input(confirm_rename, cancel_rename);
+        let menu_opened = context_menu_request.is_some();
+        if let Some(path) = context_menu_request {
+            self.show_item_context_menu(path);
+        }
+        menu_opened
     }
+}
+
+fn show_entry_name(
+    ui: &mut egui::Ui,
+    path: &Path,
+    name: &str,
+    rename_target: Option<&PathBuf>,
+    rename_name: &mut String,
+    rename_focus_pending: &mut bool,
+    size: [f32; 2],
+) -> (bool, bool) {
+    if rename_target.map(PathBuf::as_path) != Some(path) {
+        ui.add_sized(size, egui::Label::new(name).truncate().selectable(false));
+        return (false, false);
+    }
+
+    let response = ui.add_sized(
+        size,
+        egui::TextEdit::singleline(rename_name).id_salt(("rename_entry", path)),
+    );
+    if *rename_focus_pending {
+        response.request_focus();
+        let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::select_all_str(rename_name)));
+        state.store(ui.ctx(), response.id);
+        *rename_focus_pending = false;
+    }
+    if response.has_focus() {
+        let confirm = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let cancel = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        return (confirm || response.lost_focus(), cancel);
+    }
+
+    (response.lost_focus(), false)
 }
 
 #[cfg(windows)]

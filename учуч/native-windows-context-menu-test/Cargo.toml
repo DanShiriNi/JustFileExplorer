@@ -1,0 +1,22 @@
+[package]
+name = "my-app"
+version = "0.1.0"
+description = "Rust + eframe App"
+authors = ["you"]
+edition = "2021"
+
+[dependencies]
+eframe = "=0.37.0"
+egui_extras = { version = "=0.37.0", default-features = false, features = ["svg"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+] }
+rfd = "=0.15.4"

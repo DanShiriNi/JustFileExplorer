@@ -191,17 +191,26 @@ impl MyApp {
     }
 
     fn commit_path_input(&mut self) {
-        let entered_path = PathBuf::from(self.path_text.trim());
+        let input = self.path_text.trim();
+        let entered_path = PathBuf::from(input);
         if !entered_path.as_os_str().is_empty() {
             let file_path = if entered_path.is_absolute() {
-                entered_path
+                entered_path.clone()
             } else if let Some(current) = &self.folder {
                 current.join(&entered_path)
             } else {
-                entered_path
+                entered_path.clone()
             };
             if file_path.is_dir() {
                 self.open_folder(file_path);
+            } else if file_path.is_file() {
+                self.error = open_file_with_default_app(&file_path).err();
+            } else {
+                let working_dir = self.folder.clone().or_else(|| std::env::current_dir().ok());
+                self.error = match working_dir {
+                    Some(working_dir) => open_command_with_working_dir(input, &working_dir).err(),
+                    None => Some("Не удалось определить текущую папку".to_owned()),
+                };
             }
         }
         self.editing_path = false;
@@ -812,6 +821,57 @@ fn open_file_with_default_app(path: &Path) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+
+    let command = command
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let working_dir = working_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let operation = "open"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(command.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR(working_dir.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        Err(format!(
+            "Не удалось запустить команду {} (код {})",
+            String::from_utf16_lossy(&command[..command.len() - 1]),
+            result.0 as isize
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<(), String> {
+    std::process::Command::new(command)
+        .current_dir(working_dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Не удалось запустить команду {command}: {error}"))
 }
 
 #[cfg(target_os = "macos")]

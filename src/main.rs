@@ -16,6 +16,7 @@ struct FileEntry {
     path: PathBuf,
     name: String,
     size: Option<u64>,
+    total_size: Option<u64>,
     is_dir: bool,
 }
 
@@ -70,9 +71,9 @@ struct MyApp {
 
 impl MyApp {
     fn new() -> Self {
-        let mut app = Self {
+        Self {
             folder: None,
-            entries: Vec::new(),
+            entries: start_page_entries(),
             mode: DisplayMode::default(),
             selected: None,
             icon_cache: HashMap::new(),
@@ -83,12 +84,7 @@ impl MyApp {
             folder_icon: None,
             error: None,
             scan_warnings: Vec::new(),
-        };
-        match std::env::current_dir() {
-            Ok(folder) => app.open_folder(folder),
-            Err(error) => app.error = Some(format!("Не удалось получить текущую папку: {error}")),
         }
-        app
     }
 
     fn open_folder(&mut self, folder: PathBuf) {
@@ -188,7 +184,7 @@ impl MyApp {
 
     fn path_breadcrumb(&mut self, ui: &mut egui::Ui, width: f32) {
         let Some(path) = self.folder.clone() else {
-            ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+            ui.add_sized(Vec2::new(width, 26.0), egui::Label::new("Этот компьютер"));
             return;
         };
         let segments = path_segments(&path);
@@ -414,17 +410,126 @@ impl MyApp {
         }
 
         if self.folder.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label("Выберите папку для просмотра");
-            });
-            return;
+            match self.mode {
+                DisplayMode::List => self.show_drive_list(ui),
+                DisplayMode::Weight => self.show_weight(ui),
+                mode => self.show_drive_grid(ui, mode),
+            }
+        } else {
+            match self.mode {
+                DisplayMode::List => self.show_list(ui),
+                DisplayMode::Weight => self.show_weight(ui),
+                mode => self.show_icon_grid(ui, mode),
+            }
         }
+    }
 
-        match self.mode {
-            DisplayMode::List => self.show_list(ui),
-            DisplayMode::Weight => self.show_weight(ui),
-            mode => self.show_icon_grid(ui, mode),
-        }
+    fn show_drive_list(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for entry in &self.entries {
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
+                    paint_item_background(
+                        ui,
+                        rect,
+                        &response,
+                        self.selected.as_ref() == Some(&entry.path),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 4.0))),
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                draw_item_icon(
+                                    ui,
+                                    &ctx,
+                                    &mut self.icon_cache,
+                                    &entry.path,
+                                    true,
+                                    32.0,
+                                    false,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(&entry.name);
+                                    show_drive_usage(ui, entry);
+                                });
+                            });
+                        },
+                    );
+                    if response.double_clicked() {
+                        self.open_folder(entry.path.clone());
+                        break;
+                    }
+                    if response.clicked() {
+                        self.selected = Some(entry.path.clone());
+                    }
+                }
+            });
+    }
+
+    fn show_drive_grid(&mut self, ui: &mut egui::Ui, mode: DisplayMode) {
+        let Some((tile_width, tile_height, preferred_icon_size)) = mode.tile_size() else {
+            return;
+        };
+        let icon_size = preferred_icon_size.min(tile_height - 90.0);
+        let ctx = ui.ctx().clone();
+        let columns = ((ui.available_width() / tile_width).floor() as usize).max(1);
+        let rows = self.entries.len().div_ceil(columns);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, tile_height, rows, |ui, visible_rows| {
+                for row in visible_rows {
+                    ui.horizontal(|ui| {
+                        for column in 0..columns {
+                            let index = row * columns + column;
+                            if index >= self.entries.len() {
+                                break;
+                            }
+                            let entry = &self.entries[index];
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(tile_width - 8.0, tile_height - 8.0),
+                                Sense::click(),
+                            );
+                            paint_item_background(
+                                ui,
+                                rect,
+                                &response,
+                                self.selected.as_ref() == Some(&entry.path),
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(rect.shrink(8.0)),
+                                |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        draw_item_icon(
+                                            ui,
+                                            &ctx,
+                                            &mut self.icon_cache,
+                                            &entry.path,
+                                            true,
+                                            icon_size,
+                                            true,
+                                        );
+                                        ui.add_sized(
+                                            [ui.available_width(), 28.0],
+                                            egui::Label::new(&entry.name).truncate(),
+                                        );
+                                        show_drive_usage(ui, entry);
+                                    });
+                                },
+                            );
+                            if response.double_clicked() {
+                                self.open_folder(entry.path.clone());
+                                return;
+                            }
+                            if response.clicked() {
+                                self.selected = Some(entry.path.clone());
+                            }
+                        }
+                    });
+                }
+            });
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui) {
@@ -555,11 +660,38 @@ impl MyApp {
                 Color32::from_gray(82)
             };
             ui.painter().rect_filled(rect, 0.0, fill);
+            if let (Some(used), Some(total)) = (entry.size, entry.total_size) {
+                if total > 0 && rect.height() >= 12.0 {
+                    let bar_height = 5.0;
+                    let bar_bounds = Rect::from_min_size(
+                        rect.left_bottom() - Vec2::new(0.0, bar_height),
+                        Vec2::new(rect.width(), bar_height),
+                    );
+                    ui.painter()
+                        .rect_filled(bar_bounds, 0.0, Color32::from_gray(35));
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            bar_bounds.min,
+                            Vec2::new(
+                                bar_bounds.width() * (used as f32 / total as f32).clamp(0.0, 1.0),
+                                bar_height,
+                            ),
+                        ),
+                        0.0,
+                        Color32::from_rgb(86, 170, 110),
+                    );
+                }
+            }
             if rect.width() >= 48.0 && rect.height() >= 24.0 {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    format_size(entry.size.unwrap_or(0)),
+                    match (entry.size, entry.total_size) {
+                        (Some(used), Some(total)) => {
+                            format!("{} / {}", format_size(used), format_size(total))
+                        }
+                        (size, _) => format_size(size.unwrap_or(0)),
+                    },
                     egui::FontId::proportional(12.0),
                     if selected {
                         Color32::BLACK
@@ -576,7 +708,12 @@ impl MyApp {
                     "Файл"
                 },
                 entry.path.display(),
-                format_size(entry.size.unwrap_or(0))
+                match (entry.size, entry.total_size) {
+                    (Some(used), Some(total)) => {
+                        format!("{} занято из {}", format_size(used), format_size(total))
+                    }
+                    (size, _) => format_size(size.unwrap_or(0)),
+                }
             ));
             if response.double_clicked() && entry.is_dir {
                 self.open_folder(entry.path.clone());
@@ -870,6 +1007,61 @@ fn paint_fallback_icon(ui: &mut egui::Ui, is_dir: bool, size: f32) {
     }
 }
 
+#[cfg(windows)]
+fn start_page_entries() -> Vec<FileEntry> {
+    ('A'..='Z')
+        .filter_map(|drive| {
+            let path = PathBuf::from(format!(r"{drive}:\"));
+            if !path.exists() {
+                return None;
+            }
+            let space = disk_space(&path);
+            Some(FileEntry {
+                path,
+                name: format!("Диск ({drive}:)"),
+                size: space.map(|(used, _)| used),
+                total_size: space.map(|(_, total)| total),
+                is_dir: true,
+            })
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDiskFreeSpaceExW};
+
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut total = 0_u64;
+    let mut free = 0_u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(path.as_ptr()),
+            None,
+            Some(&mut total),
+            Some(&mut free),
+        )
+        .ok()?;
+    }
+    Some((total.saturating_sub(free), total))
+}
+
+#[cfg(not(windows))]
+fn start_page_entries() -> Vec<FileEntry> {
+    vec![FileEntry {
+        path: PathBuf::from("/"),
+        name: "Корневая папка".to_owned(),
+        size: None,
+        total_size: None,
+        is_dir: true,
+    }]
+}
+
 fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<PathBuf>), String> {
     let directory = std::fs::read_dir(folder)
         .map_err(|error| format!("Не удалось прочитать папку {}: {error}", folder.display()))?;
@@ -911,6 +1103,7 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             name: item.file_name().to_string_lossy().into_owned(),
             path,
             size,
+            total_size: None,
             is_dir,
         });
     }
@@ -973,6 +1166,24 @@ fn format_size(size: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+fn show_drive_usage(ui: &mut egui::Ui, entry: &FileEntry) {
+    match (entry.size, entry.total_size) {
+        (Some(used), Some(total)) if total > 0 => {
+            let fraction = used as f32 / total as f32;
+            ui.add(
+                egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).text(format!(
+                    "{} / {}",
+                    format_size(used),
+                    format_size(total)
+                )),
+            );
+        }
+        _ => {
+            ui.colored_label(Color32::GRAY, "Ёмкость недоступна");
+        }
+    }
 }
 
 struct PathSegment {
@@ -1458,6 +1669,7 @@ mod tests {
                 path: PathBuf::from(index.to_string()),
                 name: index.to_string(),
                 size: Some(size),
+                total_size: None,
                 is_dir: false,
             })
             .collect::<Vec<_>>();

@@ -206,7 +206,10 @@ impl MyApp {
             } else if file_path.is_file() {
                 self.error = open_file_with_default_app(&file_path).err();
             } else {
-                let working_dir = self.folder.clone().or_else(|| std::env::current_dir().ok());
+                let working_dir = self
+                    .folder
+                    .clone()
+                    .or_else(|| default_command_working_dir(input));
                 self.error = match working_dir {
                     Some(working_dir) => open_command_with_working_dir(input, &working_dir).err(),
                     None => Some("Не удалось определить текущую папку".to_owned()),
@@ -224,10 +227,41 @@ impl MyApp {
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(6, 4));
             frame.show(ui, |ui| {
-                ui.add_sized(
-                    Vec2::new((width - 14.0).max(0.0), 26.0),
-                    egui::Button::new("Этот компьютер").frame(false),
-                );
+                let inner_width = (width - 14.0).max(0.0);
+                if self.editing_path {
+                    let response = ui.add_sized(
+                        Vec2::new(inner_width, 26.0),
+                        egui::TextEdit::singleline(&mut self.path_text)
+                            .frame(egui::Frame::NONE)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .text_color(Color32::WHITE),
+                    );
+                    if self.focus_path_input {
+                        response.request_focus();
+                        let mut state =
+                            egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+                        state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::select_all_str(&self.path_text),
+                        ));
+                        state.store(ui.ctx(), response.id);
+                        self.focus_path_input = false;
+                    }
+                    if response.lost_focus()
+                        || ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        self.commit_path_input();
+                    }
+                } else {
+                    let response = ui.add_sized(
+                        Vec2::new(inner_width, 26.0),
+                        egui::Button::new("Этот компьютер").frame(false),
+                    );
+                    if response.clicked() {
+                        self.editing_path = true;
+                        self.focus_path_input = true;
+                        self.path_text.clear();
+                    }
+                }
             });
             return;
         };
@@ -824,6 +858,95 @@ fn open_file_with_default_app(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn default_command_working_dir(command: &str) -> Option<PathBuf> {
+    let executable = command_executable(command);
+    let executable_name = executable
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(executable)
+        .to_ascii_lowercase();
+
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from);
+    let system32 = system_root.as_deref().map(|root| root.join("System32"));
+
+    if executable_name == "cmd" || executable_name == "cmd.exe" {
+        return system32.filter(|path| path.is_dir());
+    }
+    if executable_name == "powershell" || executable_name == "powershell.exe" {
+        if let Some(powershell) =
+            system32.as_deref().map(|dir| dir.join(r"WindowsPowerShell\v1.0"))
+        {
+            if powershell.is_dir() {
+                return Some(powershell);
+            }
+        }
+    }
+
+    let executable_path = PathBuf::from(executable);
+    if executable_path.is_absolute() {
+        if let Ok(canonical) = executable_path.canonicalize() {
+            if let Some(parent) = canonical.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+
+    if let Some(path_value) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path_value) {
+            for candidate_name in command_candidate_names(executable) {
+                let candidate = directory.join(candidate_name);
+                if candidate.is_file() {
+                    return candidate.parent().map(Path::to_path_buf);
+                }
+            }
+        }
+    }
+
+    system32.filter(|path| path.is_dir())
+}
+
+#[cfg(not(windows))]
+fn default_command_working_dir(command: &str) -> Option<PathBuf> {
+    let _ = command;
+    std::env::current_dir().ok()
+}
+
+fn command_executable(command: &str) -> &str {
+    command_parts(command).0
+}
+
+fn command_parts(command: &str) -> (&str, &str) {
+    let command = command.trim();
+    if let Some(quoted) = command.strip_prefix('"') {
+        if let Some((name, rest)) = quoted.split_once('"') {
+            return (name, rest.trim());
+        }
+        return (command, "");
+    }
+    if let Some(index) = command.find(char::is_whitespace) {
+        return (&command[..index], command[index..].trim());
+    }
+    (command, "")
+}
+
+fn command_candidate_names(executable: &str) -> Vec<String> {
+    let executable_name = executable.rsplit(['\\', '/']).next().unwrap_or(executable);
+    let lower = executable_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".com") || lower.ends_with(".bat") {
+        vec![executable_name.to_owned()]
+    } else {
+        vec![
+            format!("{executable_name}.exe"),
+            format!("{executable_name}.com"),
+            format!("{executable_name}.bat"),
+            executable_name.to_owned(),
+        ]
+    }
+}
+
+#[cfg(windows)]
 fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
@@ -831,7 +954,14 @@ fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<()
         Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     };
 
-    let command = command
+    let command = command.trim();
+    let (executable, parameters) = command_parts(command);
+
+    let executable = executable
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let parameters = parameters
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
@@ -848,8 +978,8 @@ fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<()
         ShellExecuteW(
             None,
             PCWSTR(operation.as_ptr()),
-            PCWSTR(command.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(executable.as_ptr()),
+            PCWSTR(parameters.as_ptr()),
             PCWSTR(working_dir.as_ptr()),
             SW_SHOWNORMAL,
         )
@@ -857,7 +987,7 @@ fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<()
     if result.0 as isize <= 32 {
         Err(format!(
             "Не удалось запустить команду {} (код {})",
-            String::from_utf16_lossy(&command[..command.len() - 1]),
+            command,
             result.0 as isize
         ))
     } else {
@@ -1792,6 +1922,15 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_parts_separate_executable_and_arguments() {
+        assert_eq!(command_parts("cmd /k echo test"), ("cmd", "/k echo test"));
+        assert_eq!(
+            command_parts("\"C:\\Program Files\\Tool.exe\" --help"),
+            ("C:\\Program Files\\Tool.exe", "--help")
+        );
+    }
 
     #[test]
     fn path_breadcrumb_starts_with_this_computer() {

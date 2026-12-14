@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "Just File Explorer"
 authors = ["DanShiriNi"]
 license = "GPL-3.0-or-later"
-edition = "2021"
+edition = "2024"
 
 [build-dependencies]
 winresource = "0.1"

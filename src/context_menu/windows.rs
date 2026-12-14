@@ -18,9 +18,10 @@ use windows::{
                 SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SVGIO_BACKGROUND,
             },
             WindowsAndMessaging::{
-                CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, GetMenuItemCount,
-                GetMenuItemID, GetMenuStringW, GetSubMenu, PostMessageW, SetForegroundWindow,
-                TrackPopupMenu, HMENU, MF_BYPOSITION, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
+                AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetCursorPos,
+                GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
+                InsertMenuW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HMENU,
+                MF_BYPOSITION, MF_POPUP, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
                 WM_INITMENUPOPUP, WM_MEASUREITEM, WM_NULL,
             },
         },
@@ -28,6 +29,7 @@ use windows::{
 };
 
 const MENU_SUBCLASS_ID: usize = 1;
+const APP_COMMAND_COUNT: u32 = 17;
 
 struct ComApartment;
 
@@ -220,10 +222,17 @@ unsafe fn show_context_menu(
         } else {
             Default::default()
         };
-    context_menu
-        .QueryContextMenu(menu.0, 0, 1, 0x7fff, flags)
+    let query_result = context_menu.QueryContextMenu(menu.0, 0, 1, 0x7fff, flags);
+    query_result
         .ok()
         .map_err(|error| format!("Не удалось заполнить контекстное меню: {error}"))?;
+    let first_app_command = (query_result.0 as u32 & 0xffff).saturating_add(1);
+    if first_app_command + APP_COMMAND_COUNT - 1 > 0x7fff {
+        return Err(String::from(
+            "Не удалось добавить команды отображения и сортировки в контекстное меню.",
+        ));
+    }
+    append_app_submenus(menu.0, first_app_command)?;
 
     let mut point = POINT::default();
     GetCursorPos(&mut point)
@@ -262,6 +271,9 @@ unsafe fn show_context_menu(
     let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
     drop(_menu_message_forwarder);
     if command.0 != 0 {
+        if let Some(action) = app_action_for_command(command.0 as u32, first_app_command) {
+            return Ok(Some(action));
+        }
         if let Some(action) = find_intercepted_action(menu.0, command.0 as u32) {
             return Ok(Some(action));
         }
@@ -283,6 +295,144 @@ unsafe fn show_context_menu(
     }
 
     Ok(None)
+}
+
+unsafe fn append_app_submenus(menu: HMENU, first_command: u32) -> Result<(), String> {
+    let view_menu = CreatePopupMenu()
+        .map_err(|error| format!("Не удалось создать меню отображения: {error}"))?;
+    let sort_menu = match CreatePopupMenu() {
+        Ok(menu) => menu,
+        Err(error) => {
+            let _ = DestroyMenu(view_menu);
+            return Err(format!("Не удалось создать меню сортировки: {error}"));
+        }
+    };
+    let grouping_menu = match CreatePopupMenu() {
+        Ok(menu) => menu,
+        Err(error) => {
+            let _ = DestroyMenu(view_menu);
+            let _ = DestroyMenu(sort_menu);
+            return Err(format!("Не удалось создать меню группировки: {error}"));
+        }
+    };
+
+    let view_items = [
+        ("Список", 0),
+        ("Маленькие значки", 1),
+        ("Средние значки", 2),
+        ("Большие значки", 3),
+        ("Огромные значки", 4),
+        ("Вес элементов", 5),
+    ];
+    let sort_items = [
+        ("Название", 6),
+        ("Дата создания", 7),
+        ("Дата изменения", 8),
+        ("Тип файла", 9),
+        ("Вес", 10),
+        ("По возрастанию", 11),
+        ("По убыванию", 12),
+    ];
+    let grouping_items = [
+        ("Без группировки", 13),
+        ("По имени", 14),
+        ("По типу файла", 15),
+        ("По размеру", 16),
+    ];
+
+    for (label, offset) in view_items {
+        if let Err(error) = append_labeled_command(view_menu, label, first_command + offset) {
+            let _ = DestroyMenu(view_menu);
+            let _ = DestroyMenu(sort_menu);
+            let _ = DestroyMenu(grouping_menu);
+            return Err(error);
+        }
+    }
+    for (label, offset) in sort_items {
+        if let Err(error) = append_labeled_command(sort_menu, label, first_command + offset) {
+            let _ = DestroyMenu(view_menu);
+            let _ = DestroyMenu(sort_menu);
+            let _ = DestroyMenu(grouping_menu);
+            return Err(error);
+        }
+    }
+    for (label, offset) in grouping_items {
+        if let Err(error) = append_labeled_command(grouping_menu, label, first_command + offset) {
+            let _ = DestroyMenu(view_menu);
+            let _ = DestroyMenu(sort_menu);
+            let _ = DestroyMenu(grouping_menu);
+            return Err(error);
+        }
+    }
+
+    for position in (0..GetMenuItemCount(Some(menu))).rev() {
+        if is_builtin_view_sort_group(&menu_item_label(menu, position)) {
+            if let Err(error) = DeleteMenu(menu, position as u32, MF_BYPOSITION) {
+                let _ = DestroyMenu(view_menu);
+                let _ = DestroyMenu(sort_menu);
+                let _ = DestroyMenu(grouping_menu);
+                return Err(format!("Не удалось убрать системный пункт меню: {error}"));
+            }
+        }
+    }
+
+    let custom_menus = [
+        ("Вид", view_menu),
+        ("Сортировка", sort_menu),
+        ("Группировка", grouping_menu),
+    ];
+    for (position, (label, submenu)) in custom_menus.into_iter().enumerate() {
+        let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+        if let Err(error) = InsertMenuW(
+            menu,
+            position as u32,
+            MF_BYPOSITION | MF_POPUP,
+            submenu.0 as usize,
+            PCWSTR(label.as_ptr()),
+        ) {
+            for (_, unowned_submenu) in custom_menus.into_iter().skip(position) {
+                let _ = DestroyMenu(unowned_submenu);
+            }
+            return Err(format!(
+                "Не удалось добавить собственные пункты меню: {error}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+unsafe fn append_labeled_command(menu: HMENU, label: &str, command: u32) -> Result<(), String> {
+    let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+    AppendMenuW(menu, MF_STRING, command as usize, PCWSTR(label.as_ptr()))
+        .map_err(|error| format!("Не удалось добавить пункт контекстного меню: {error}"))
+}
+
+fn app_action_for_command(
+    command_id: u32,
+    first_command: u32,
+) -> Option<crate::context_menu::Action> {
+    use crate::context_menu::{Action, GroupingCriterion, SortCriterion, SortDirection, ViewMode};
+
+    match command_id.checked_sub(first_command)? {
+        0 => Some(Action::SetView(ViewMode::List)),
+        1 => Some(Action::SetView(ViewMode::SmallIcons)),
+        2 => Some(Action::SetView(ViewMode::MediumIcons)),
+        3 => Some(Action::SetView(ViewMode::LargeIcons)),
+        4 => Some(Action::SetView(ViewMode::HugeIcons)),
+        5 => Some(Action::SetView(ViewMode::Weight)),
+        6 => Some(Action::SetSortCriterion(SortCriterion::Name)),
+        7 => Some(Action::SetSortCriterion(SortCriterion::Created)),
+        8 => Some(Action::SetSortCriterion(SortCriterion::Modified)),
+        9 => Some(Action::SetSortCriterion(SortCriterion::FileType)),
+        10 => Some(Action::SetSortCriterion(SortCriterion::Weight)),
+        11 => Some(Action::SetSortDirection(SortDirection::Ascending)),
+        12 => Some(Action::SetSortDirection(SortDirection::Descending)),
+        13 => Some(Action::SetGrouping(GroupingCriterion::None)),
+        14 => Some(Action::SetGrouping(GroupingCriterion::Name)),
+        15 => Some(Action::SetGrouping(GroupingCriterion::FileType)),
+        16 => Some(Action::SetGrouping(GroupingCriterion::Weight)),
+        _ => None,
+    }
 }
 
 unsafe extern "system" fn context_menu_subclass_proc(
@@ -323,21 +473,18 @@ unsafe fn find_intercepted_action(
     menu: HMENU,
     command_id: u32,
 ) -> Option<crate::context_menu::Action> {
-    find_intercepted_action_in_menu(menu, command_id, &mut Vec::new())
+    find_intercepted_action_in_menu(menu, command_id)
 }
 
 unsafe fn find_intercepted_action_in_menu(
     menu: HMENU,
     command_id: u32,
-    parents: &mut Vec<String>,
 ) -> Option<crate::context_menu::Action> {
     for position in 0..GetMenuItemCount(Some(menu)) {
         let label = menu_item_label(menu, position);
         let submenu = GetSubMenu(menu, position);
         if !submenu.is_invalid() {
-            parents.push(label);
-            let action = find_intercepted_action_in_menu(submenu, command_id, parents);
-            parents.pop();
+            let action = find_intercepted_action_in_menu(submenu, command_id);
             if action.is_some() {
                 return action;
             }
@@ -349,11 +496,6 @@ unsafe fn find_intercepted_action_in_menu(
         }
 
         let normalized_label = normalize_menu_label(&label);
-        if parents.iter().any(|parent| is_view_menu(parent)) {
-            if let Some(mode) = parse_view_mode(&normalized_label) {
-                return Some(crate::context_menu::Action::SetView(mode));
-            }
-        }
         if matches!(normalized_label.as_str(), "переименовать" | "rename") {
             return Some(crate::context_menu::Action::Rename);
         }
@@ -381,39 +523,57 @@ fn normalize_menu_label(label: &str) -> String {
     label.to_lowercase()
 }
 
-fn is_view_menu(label: &str) -> bool {
+fn is_builtin_view_sort_group(label: &str) -> bool {
     matches!(
         normalize_menu_label(label).as_str(),
-        "вид" | "view" | "просмотр"
+        "вид" | "view" | "сортировка" | "sort" | "группировка" | "group"
     )
 }
 
-fn parse_view_mode(label: &str) -> Option<crate::context_menu::ViewMode> {
-    use crate::context_menu::ViewMode;
+#[cfg(test)]
+mod tests {
+    use super::is_builtin_view_sort_group;
+    use crate::context_menu::{SortCriterion, SortDirection, ViewMode};
 
-    if label.contains("очень круп")
-        || label.contains("огром")
-        || label.contains("extra large")
-        || label.contains("huge")
-    {
-        Some(ViewMode::HugeIcons)
-    } else if label.contains("крупн") || label.contains("large") {
-        Some(ViewMode::LargeIcons)
-    } else if label.contains("средн") || label.contains("medium") || label.contains("tile") {
-        Some(ViewMode::MediumIcons)
-    } else if label.contains("мелк") || label.contains("малень") || label.contains("small")
-    {
-        Some(ViewMode::SmallIcons)
-    } else if label.contains("список")
-        || label.contains("list")
-        || label.contains("таблиц")
-        || label.contains("подробн")
-        || label.contains("detail")
-        || label.contains("content")
-    {
-        Some(ViewMode::List)
-    } else {
-        None
+    #[test]
+    fn identifies_shell_menus_to_replace_without_removing_refresh() {
+        assert!(is_builtin_view_sort_group("Вид"));
+        assert!(is_builtin_view_sort_group("Сортировка"));
+        assert!(is_builtin_view_sort_group("Группировка"));
+        assert!(!is_builtin_view_sort_group("Обновить"));
+    }
+
+    #[test]
+    fn maps_app_menu_commands_to_actions() {
+        assert_eq!(
+            super::app_action_for_command(105, 100),
+            Some(crate::context_menu::Action::SetView(ViewMode::Weight))
+        );
+        assert_eq!(
+            super::app_action_for_command(106, 100),
+            Some(crate::context_menu::Action::SetSortCriterion(
+                SortCriterion::Name
+            ))
+        );
+        assert_eq!(
+            super::app_action_for_command(112, 100),
+            Some(crate::context_menu::Action::SetSortDirection(
+                SortDirection::Descending
+            ))
+        );
+        assert_eq!(
+            super::app_action_for_command(109, 100),
+            Some(crate::context_menu::Action::SetSortCriterion(
+                SortCriterion::FileType
+            ))
+        );
+        assert_eq!(
+            super::app_action_for_command(116, 100),
+            Some(crate::context_menu::Action::SetGrouping(
+                crate::context_menu::GroupingCriterion::Weight
+            ))
+        );
+        assert_eq!(super::app_action_for_command(117, 100), None);
     }
 }
 

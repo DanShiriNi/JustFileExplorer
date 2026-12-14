@@ -32,6 +32,7 @@ enum SortCriterion {
     Name,
     Created,
     Modified,
+    FileType,
     Weight,
 }
 
@@ -41,7 +42,28 @@ impl SortCriterion {
             Self::Name => "Название",
             Self::Created => "Дата создания",
             Self::Modified => "Дата изменения",
+            Self::FileType => "Тип файла",
             Self::Weight => "Вес",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GroupingCriterion {
+    #[default]
+    None,
+    Name,
+    FileType,
+    Weight,
+}
+
+impl GroupingCriterion {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Без группировки",
+            Self::Name => "По имени",
+            Self::FileType => "По типу файла",
+            Self::Weight => "По размеру",
         }
     }
 }
@@ -102,6 +124,7 @@ struct MyApp {
     mode: DisplayMode,
     sort_criterion: SortCriterion,
     sort_direction: SortDirection,
+    grouping: GroupingCriterion,
     selected: Option<PathBuf>,
     rename_target: Option<PathBuf>,
     rename_name: String,
@@ -124,6 +147,7 @@ impl MyApp {
             mode: DisplayMode::default(),
             sort_criterion: SortCriterion::default(),
             sort_direction: SortDirection::default(),
+            grouping: GroupingCriterion::default(),
             selected: None,
             rename_target: None,
             rename_name: String::new(),
@@ -140,8 +164,9 @@ impl MyApp {
     }
 
     fn open_folder(&mut self, folder: PathBuf) {
-        let with_sizes =
-            self.mode == DisplayMode::Weight || self.sort_criterion == SortCriterion::Weight;
+        let with_sizes = self.mode == DisplayMode::Weight
+            || self.sort_criterion == SortCriterion::Weight
+            || self.grouping == GroupingCriterion::Weight;
         match read_folder(&folder, with_sizes) {
             Ok((entries, warnings)) => {
                 self.folder = Some(folder);
@@ -206,6 +231,38 @@ impl MyApp {
         self.refresh_folder();
     }
 
+    fn set_sort_criterion(&mut self, criterion: SortCriterion) {
+        if self.sort_criterion == criterion {
+            return;
+        }
+        self.sort_criterion = criterion;
+        if criterion == SortCriterion::Weight {
+            self.refresh_folder();
+        } else {
+            self.sort_entries();
+        }
+    }
+
+    fn set_sort_direction(&mut self, direction: SortDirection) {
+        if self.sort_direction == direction {
+            return;
+        }
+        self.sort_direction = direction;
+        self.sort_entries();
+    }
+
+    fn set_grouping(&mut self, grouping: GroupingCriterion) {
+        if self.grouping == grouping {
+            return;
+        }
+        self.grouping = grouping;
+        if grouping == GroupingCriterion::Weight {
+            self.refresh_folder();
+        } else {
+            self.sort_entries();
+        }
+    }
+
     fn show_item_context_menu(&mut self, path: PathBuf) {
         match context_menu::show_item(&path) {
             Ok(action) => self.handle_context_menu_action(action, Some(path)),
@@ -247,8 +304,35 @@ impl MyApp {
                     context_menu::ViewMode::MediumIcons => DisplayMode::MediumIcons,
                     context_menu::ViewMode::LargeIcons => DisplayMode::LargeIcons,
                     context_menu::ViewMode::HugeIcons => DisplayMode::HugeIcons,
+                    context_menu::ViewMode::Weight => DisplayMode::Weight,
                 };
                 self.set_display_mode(mode);
+            }
+            Some(context_menu::Action::SetSortCriterion(criterion)) => {
+                let criterion = match criterion {
+                    context_menu::SortCriterion::Name => SortCriterion::Name,
+                    context_menu::SortCriterion::Created => SortCriterion::Created,
+                    context_menu::SortCriterion::Modified => SortCriterion::Modified,
+                    context_menu::SortCriterion::FileType => SortCriterion::FileType,
+                    context_menu::SortCriterion::Weight => SortCriterion::Weight,
+                };
+                self.set_sort_criterion(criterion);
+            }
+            Some(context_menu::Action::SetSortDirection(direction)) => {
+                let direction = match direction {
+                    context_menu::SortDirection::Ascending => SortDirection::Ascending,
+                    context_menu::SortDirection::Descending => SortDirection::Descending,
+                };
+                self.set_sort_direction(direction);
+            }
+            Some(context_menu::Action::SetGrouping(grouping)) => {
+                let grouping = match grouping {
+                    context_menu::GroupingCriterion::None => GroupingCriterion::None,
+                    context_menu::GroupingCriterion::Name => GroupingCriterion::Name,
+                    context_menu::GroupingCriterion::FileType => GroupingCriterion::FileType,
+                    context_menu::GroupingCriterion::Weight => GroupingCriterion::Weight,
+                };
+                self.set_grouping(grouping);
             }
             Some(context_menu::Action::Refresh) => {
                 if self.folder.is_some() {
@@ -327,7 +411,12 @@ impl MyApp {
     fn sort_entries(&mut self) {
         let criterion = self.sort_criterion;
         let direction = self.sort_direction;
+        let grouping = self.grouping;
         self.entries.sort_by(|left, right| {
+            let group_order = group_key(left, grouping).cmp(&group_key(right, grouping));
+            if group_order != std::cmp::Ordering::Equal {
+                return group_order;
+            }
             let directory_order = right.is_dir.cmp(&left.is_dir);
             if directory_order != std::cmp::Ordering::Equal {
                 return directory_order;
@@ -336,6 +425,9 @@ impl MyApp {
                 SortCriterion::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
                 SortCriterion::Created => compare_optional_time(left.created, right.created),
                 SortCriterion::Modified => compare_optional_time(left.modified, right.modified),
+                SortCriterion::FileType => file_type_key(left)
+                    .cmp(&file_type_key(right))
+                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
                 SortCriterion::Weight => left.size.unwrap_or(0).cmp(&right.size.unwrap_or(0)),
             };
             match direction {
@@ -672,7 +764,7 @@ impl MyApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label("Отображение:");
-                    let old_mode = self.mode;
+                    let mut selected_mode = self.mode;
                     egui::ComboBox::from_id_salt("display_mode_select")
                         .selected_text(self.mode.label())
                         .show_ui(ui, |ui| {
@@ -684,18 +776,14 @@ impl MyApp {
                                 DisplayMode::HugeIcons,
                                 DisplayMode::Weight,
                             ] {
-                                ui.selectable_value(&mut self.mode, mode, mode.label());
+                                ui.selectable_value(&mut selected_mode, mode, mode.label());
                             }
                         });
-                    if old_mode != self.mode {
-                        self.icon_cache.clear();
-                        self.refresh_folder();
-                    }
+                    self.set_display_mode(selected_mode);
 
                     ui.separator();
                     ui.label("Сортировка:");
-                    let old_criterion = self.sort_criterion;
-                    let old_direction = self.sort_direction;
+                    let mut selected_criterion = self.sort_criterion;
                     egui::ComboBox::from_id_salt("sort_criterion_select")
                         .selected_text(self.sort_criterion.label())
                         .show_ui(ui, |ui| {
@@ -703,35 +791,52 @@ impl MyApp {
                                 SortCriterion::Name,
                                 SortCriterion::Created,
                                 SortCriterion::Modified,
+                                SortCriterion::FileType,
                                 SortCriterion::Weight,
                             ] {
                                 ui.selectable_value(
-                                    &mut self.sort_criterion,
+                                    &mut selected_criterion,
                                     criterion,
                                     criterion.label(),
                                 );
                             }
                         });
+                    self.set_sort_criterion(selected_criterion);
+
+                    let mut selected_direction = self.sort_direction;
                     egui::ComboBox::from_id_salt("sort_direction_select")
                         .selected_text(self.sort_direction.label())
                         .show_ui(ui, |ui| {
                             for direction in [SortDirection::Ascending, SortDirection::Descending] {
                                 ui.selectable_value(
-                                    &mut self.sort_direction,
+                                    &mut selected_direction,
                                     direction,
                                     direction.label(),
                                 );
                             }
                         });
-                    if old_criterion != self.sort_criterion
-                        && self.sort_criterion == SortCriterion::Weight
-                    {
-                        self.refresh_folder();
-                    } else if old_criterion != self.sort_criterion
-                        || old_direction != self.sort_direction
-                    {
-                        self.sort_entries();
-                    }
+                    self.set_sort_direction(selected_direction);
+
+                    ui.separator();
+                    ui.label("Группировка:");
+                    let mut selected_grouping = self.grouping;
+                    egui::ComboBox::from_id_salt("grouping_select")
+                        .selected_text(self.grouping.label())
+                        .show_ui(ui, |ui| {
+                            for grouping in [
+                                GroupingCriterion::None,
+                                GroupingCriterion::Name,
+                                GroupingCriterion::FileType,
+                                GroupingCriterion::Weight,
+                            ] {
+                                ui.selectable_value(
+                                    &mut selected_grouping,
+                                    grouping,
+                                    grouping.label(),
+                                );
+                            }
+                        });
+                    self.set_grouping(selected_grouping);
                 });
             });
     }
@@ -786,7 +891,15 @@ impl MyApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let mut previous_group = None;
                 for entry in &self.entries {
+                    let group = group_key(entry, self.grouping);
+                    if self.grouping != GroupingCriterion::None
+                        && previous_group.as_ref() != Some(&group)
+                    {
+                        ui.heading(group_title(entry, self.grouping));
+                        previous_group = Some(group);
+                    }
                     let (rect, response) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
                     paint_item_background(
@@ -877,34 +990,43 @@ impl MyApp {
                                 &response,
                                 self.selected.as_ref() == Some(&entry.path),
                             );
-                            ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(rect.shrink(8.0)),
-                                |ui| {
-                                    ui.vertical_centered(|ui| {
-                                        draw_item_icon(
-                                            ui,
-                                            &ctx,
-                                            &mut self.icon_cache,
-                                            &entry.path,
-                                            true,
-                                            icon_size,
-                                            true,
-                                        );
-                                        let (confirm, cancel) = show_entry_name(
-                                            ui,
-                                            &entry.path,
-                                            &entry.name,
-                                            rename_target.as_ref(),
-                                            &mut self.rename_name,
-                                            &mut self.rename_focus_pending,
-                                            [ui.available_width(), 28.0],
-                                        );
-                                        confirm_rename |= confirm;
-                                        cancel_rename |= cancel;
-                                        show_drive_usage(ui, entry);
-                                    });
-                                },
-                            );
+                            let grouped_start = is_group_start(&self.entries, index, self.grouping);
+                            if grouped_start {
+                                paint_group_label(ui, rect, entry, self.grouping);
+                            }
+                            let content_rect = if grouped_start {
+                                Rect::from_min_max(
+                                    rect.min + Vec2::new(8.0, 22.0),
+                                    rect.max - Vec2::splat(8.0),
+                                )
+                            } else {
+                                rect.shrink(8.0)
+                            };
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                                ui.vertical_centered(|ui| {
+                                    draw_item_icon(
+                                        ui,
+                                        &ctx,
+                                        &mut self.icon_cache,
+                                        &entry.path,
+                                        true,
+                                        icon_size,
+                                        true,
+                                    );
+                                    let (confirm, cancel) = show_entry_name(
+                                        ui,
+                                        &entry.path,
+                                        &entry.name,
+                                        rename_target.as_ref(),
+                                        &mut self.rename_name,
+                                        &mut self.rename_focus_pending,
+                                        [ui.available_width(), 28.0],
+                                    );
+                                    confirm_rename |= confirm;
+                                    cancel_rename |= cancel;
+                                    show_drive_usage(ui, entry);
+                                });
+                            });
                             if response.secondary_clicked() {
                                 self.selected = Some(entry.path.clone());
                                 context_menu_request = Some(entry.path.clone());
@@ -935,7 +1057,15 @@ impl MyApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let mut previous_group = None;
                 for entry in &self.entries {
+                    let group = group_key(entry, self.grouping);
+                    if self.grouping != GroupingCriterion::None
+                        && previous_group.as_ref() != Some(&group)
+                    {
+                        ui.heading(group_title(entry, self.grouping));
+                        previous_group = Some(group);
+                    }
                     let (rect, response) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
                     paint_item_background(
@@ -1022,33 +1152,42 @@ impl MyApp {
                                 &response,
                                 self.selected.as_ref() == Some(&entry.path),
                             );
-                            ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(rect.shrink(8.0)),
-                                |ui| {
-                                    ui.vertical_centered(|ui| {
-                                        draw_item_icon(
-                                            ui,
-                                            &ctx,
-                                            &mut self.icon_cache,
-                                            &entry.path,
-                                            entry.is_dir,
-                                            icon_size,
-                                            true,
-                                        );
-                                        let (confirm, cancel) = show_entry_name(
-                                            ui,
-                                            &entry.path,
-                                            &entry.name,
-                                            rename_target.as_ref(),
-                                            &mut self.rename_name,
-                                            &mut self.rename_focus_pending,
-                                            [ui.available_width(), 32.0],
-                                        );
-                                        confirm_rename |= confirm;
-                                        cancel_rename |= cancel;
-                                    });
-                                },
-                            );
+                            let grouped_start = is_group_start(&self.entries, index, self.grouping);
+                            if grouped_start {
+                                paint_group_label(ui, rect, entry, self.grouping);
+                            }
+                            let content_rect = if grouped_start {
+                                Rect::from_min_max(
+                                    rect.min + Vec2::new(8.0, 22.0),
+                                    rect.max - Vec2::splat(8.0),
+                                )
+                            } else {
+                                rect.shrink(8.0)
+                            };
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                                ui.vertical_centered(|ui| {
+                                    draw_item_icon(
+                                        ui,
+                                        &ctx,
+                                        &mut self.icon_cache,
+                                        &entry.path,
+                                        entry.is_dir,
+                                        icon_size,
+                                        true,
+                                    );
+                                    let (confirm, cancel) = show_entry_name(
+                                        ui,
+                                        &entry.path,
+                                        &entry.name,
+                                        rename_target.as_ref(),
+                                        &mut self.rename_name,
+                                        &mut self.rename_focus_pending,
+                                        [ui.available_width(), 32.0],
+                                    );
+                                    confirm_rename |= confirm;
+                                    cancel_rename |= cancel;
+                                });
+                            });
                             if response.secondary_clicked() {
                                 self.selected = Some(entry.path.clone());
                                 context_menu_request = Some(entry.path.clone());
@@ -1097,6 +1236,22 @@ impl MyApp {
                 Color32::from_gray(82)
             };
             ui.painter().rect_filled(rect, 0.0, fill);
+            if rect.width() >= 90.0
+                && rect.height() >= 32.0
+                && is_group_start(&self.entries, index, self.grouping)
+            {
+                ui.painter().with_clip_rect(rect).text(
+                    rect.left_top() + Vec2::new(4.0, 3.0),
+                    egui::Align2::LEFT_TOP,
+                    group_title(entry, self.grouping),
+                    egui::FontId::proportional(10.0),
+                    if selected {
+                        Color32::BLACK
+                    } else {
+                        Color32::LIGHT_BLUE
+                    },
+                );
+            }
             if let (Some(used), Some(total)) = (entry.size, entry.total_size) {
                 if total > 0 && rect.height() >= 12.0 {
                     let bar_height = 5.0;
@@ -1931,6 +2086,65 @@ fn compare_optional_time(
     }
 }
 
+fn file_type_key(entry: &FileEntry) -> String {
+    if entry.is_dir {
+        return String::from("папка");
+    }
+    entry
+        .path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase())
+        .filter(|extension| !extension.is_empty())
+        .unwrap_or_else(|| String::from("без расширения"))
+}
+
+fn group_key(entry: &FileEntry, grouping: GroupingCriterion) -> String {
+    match grouping {
+        GroupingCriterion::None => String::new(),
+        GroupingCriterion::Name => entry
+            .name
+            .chars()
+            .next()
+            .map(|character| character.to_uppercase().collect())
+            .unwrap_or_else(|| String::from("#")),
+        GroupingCriterion::FileType => file_type_key(entry),
+        GroupingCriterion::Weight if entry.is_dir => String::from("Папки"),
+        GroupingCriterion::Weight => match entry.size {
+            Some(size) if size < 1024 => String::from("До 1 КБ"),
+            Some(size) if size < 1024 * 1024 => String::from("1 КБ – 1 МБ"),
+            Some(size) if size < 1024 * 1024 * 1024 => String::from("1 МБ – 1 ГБ"),
+            Some(_) => String::from("Более 1 ГБ"),
+            None => String::from("Размер неизвестен"),
+        },
+    }
+}
+
+fn group_title(entry: &FileEntry, grouping: GroupingCriterion) -> String {
+    let value = group_key(entry, grouping);
+    match grouping {
+        GroupingCriterion::None => String::new(),
+        GroupingCriterion::Name => format!("Имя: {value}"),
+        GroupingCriterion::FileType => format!("Тип файла: {value}"),
+        GroupingCriterion::Weight => format!("Размер: {value}"),
+    }
+}
+
+fn is_group_start(entries: &[FileEntry], index: usize, grouping: GroupingCriterion) -> bool {
+    grouping != GroupingCriterion::None
+        && (index == 0
+            || group_key(&entries[index - 1], grouping) != group_key(&entries[index], grouping))
+}
+
+fn paint_group_label(ui: &egui::Ui, rect: Rect, entry: &FileEntry, grouping: GroupingCriterion) {
+    ui.painter().with_clip_rect(rect).text(
+        rect.left_top() + Vec2::new(6.0, 4.0),
+        egui::Align2::LEFT_TOP,
+        group_title(entry, grouping),
+        egui::FontId::proportional(10.0),
+        Color32::LIGHT_BLUE,
+    );
+}
+
 fn format_size(size: u64) -> String {
     const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
     let mut value = size as f64;
@@ -2402,6 +2616,18 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    fn test_entry(name: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            path: PathBuf::from(name),
+            name: name.to_owned(),
+            size: Some(1),
+            total_size: None,
+            created: None,
+            modified: None,
+            is_dir,
+        }
+    }
+
     #[test]
     fn command_parts_separate_executable_and_arguments() {
         assert_eq!(command_parts("cmd /k echo test"), ("cmd", "/k echo test"));
@@ -2466,6 +2692,47 @@ mod tests {
         );
 
         std::fs::remove_dir_all(folder).expect("temporary folder should be removed");
+    }
+
+    #[test]
+    fn sorts_files_by_type_and_then_name() {
+        let mut app = MyApp::new();
+        app.entries = vec![
+            test_entry("b.txt", false),
+            test_entry("z.rs", false),
+            test_entry("folder", true),
+            test_entry("a.rs", false),
+        ];
+        app.sort_criterion = SortCriterion::FileType;
+        app.sort_entries();
+
+        assert_eq!(
+            app.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["folder", "a.rs", "z.rs", "b.txt"]
+        );
+    }
+
+    #[test]
+    fn grouping_keeps_matching_types_together() {
+        let mut app = MyApp::new();
+        app.entries = vec![
+            test_entry("a.txt", false),
+            test_entry("z.rs", false),
+            test_entry("b.txt", false),
+        ];
+        app.grouping = GroupingCriterion::FileType;
+        app.sort_entries();
+
+        let types = app
+            .entries
+            .iter()
+            .map(|entry| group_key(entry, app.grouping))
+            .collect::<Vec<_>>();
+        assert_eq!(types, ["rs", "txt", "txt"]);
+        assert_eq!(group_title(&app.entries[0], app.grouping), "Тип файла: rs");
     }
 
     #[test]

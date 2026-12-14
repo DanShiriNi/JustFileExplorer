@@ -7,12 +7,39 @@ pub(crate) enum ViewMode {
     MediumIcons,
     LargeIcons,
     HugeIcons,
+    Weight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SortCriterion {
+    Name,
+    Created,
+    Modified,
+    FileType,
+    Weight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupingCriterion {
+    None,
+    Name,
+    FileType,
+    Weight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Rename,
     SetView(ViewMode),
+    SetSortCriterion(SortCriterion),
+    SetSortDirection(SortDirection),
+    SetGrouping(GroupingCriterion),
     Refresh,
 }
 

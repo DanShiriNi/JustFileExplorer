@@ -186,6 +186,7 @@ pub(super) fn show_folder_background(
             false,
             path.is_dir().then_some(path),
             selection,
+            true,
         )
     })
 }
@@ -221,7 +222,7 @@ unsafe fn show_item_pidl(
     let context_menu = parent
         .GetUIObjectOf::<IContextMenu>(GetForegroundWindow(), &[child_pidl], None)
         .map_err(|error| format!("Не удалось получить контекстное меню: {error}"))?;
-    show_context_menu(&context_menu, allow_rename, working_dir, selection)
+    show_context_menu(&context_menu, allow_rename, working_dir, selection, false)
 }
 
 unsafe fn show_context_menu(
@@ -229,6 +230,7 @@ unsafe fn show_context_menu(
     allow_rename: bool,
     working_dir: Option<&Path>,
     selection: crate::context_menu::MenuSelection,
+    include_app_menus: bool,
 ) -> Result<Option<crate::context_menu::Action>, String> {
     let menu =
         PopupMenu(CreatePopupMenu().map_err(|error| format!("Не удалось создать меню: {error}"))?);
@@ -242,13 +244,18 @@ unsafe fn show_context_menu(
     query_result
         .ok()
         .map_err(|error| format!("Не удалось заполнить контекстное меню: {error}"))?;
-    let first_app_command = (query_result.0 as u32 & 0xffff).saturating_add(1);
-    if first_app_command + APP_COMMAND_COUNT - 1 > 0x7fff {
-        return Err(String::from(
-            "Не удалось добавить команды отображения и сортировки в контекстное меню.",
-        ));
-    }
-    append_app_submenus(menu.0, first_app_command, selection)?;
+    let first_app_command = if include_app_menus {
+        let first_command = (query_result.0 as u32 & 0xffff).saturating_add(1);
+        if first_command + APP_COMMAND_COUNT - 1 > 0x7fff {
+            return Err(String::from(
+                "Не удалось добавить команды отображения и сортировки в контекстное меню.",
+            ));
+        }
+        append_app_submenus(menu.0, first_command, selection)?;
+        Some(first_command)
+    } else {
+        None
+    };
 
     let mut point = POINT::default();
     GetCursorPos(&mut point)
@@ -287,8 +294,10 @@ unsafe fn show_context_menu(
     let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
     drop(_menu_message_forwarder);
     if command.0 != 0 {
-        if let Some(action) = app_action_for_command(command.0 as u32, first_app_command) {
-            return Ok(Some(action));
+        if let Some(first_command) = first_app_command {
+            if let Some(action) = app_action_for_command(command.0 as u32, first_command) {
+                return Ok(Some(action));
+            }
         }
         if let Some(action) = find_intercepted_action(menu.0, command.0 as u32) {
             return Ok(Some(action));

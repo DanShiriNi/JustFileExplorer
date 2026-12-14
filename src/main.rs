@@ -63,6 +63,7 @@ struct FileEntry {
     created: Option<SystemTime>,
     modified: Option<SystemTime>,
     is_dir: bool,
+    is_hidden: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -83,18 +84,6 @@ enum SortCriterion {
     Weight,
 }
 
-impl SortCriterion {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Название",
-            Self::Created => "Дата создания",
-            Self::Modified => "Дата изменения",
-            Self::FileType => "Тип файла",
-            Self::Weight => "Вес",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum GroupingCriterion {
     #[default]
@@ -104,31 +93,11 @@ enum GroupingCriterion {
     Weight,
 }
 
-impl GroupingCriterion {
-    fn label(self) -> &'static str {
-        match self {
-            Self::None => "Без группировки",
-            Self::Name => "По имени",
-            Self::FileType => "По типу файла",
-            Self::Weight => "По размеру",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum SortDirection {
     #[default]
     Ascending,
     Descending,
-}
-
-impl SortDirection {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Ascending => "А–Я",
-            Self::Descending => "Я–А",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -143,17 +112,6 @@ enum DisplayMode {
 }
 
 impl DisplayMode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::List => "Список",
-            Self::SmallIcons => "Маленькие значки",
-            Self::MediumIcons => "Средние значки",
-            Self::LargeIcons => "Большие значки",
-            Self::HugeIcons => "Огромные значки",
-            Self::Weight => "Вес элементов",
-        }
-    }
-
     fn tile_size(self) -> Option<(f32, f32, f32)> {
         match self {
             Self::List | Self::Weight => None,
@@ -1286,92 +1244,79 @@ impl MyApp {
             .map(|selected| self.navigate_to(selected));
     }
 
-    fn show_mode_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("display_mode")
-            .exact_size(42.0)
+    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        let mut requested_mode = None;
+        egui::Panel::bottom("status_bar")
+            .exact_size(32.0)
+            .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(30, 30, 30))
-                    .inner_margin(egui::Margin::symmetric(10, 5)),
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)))
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label("Отображение:");
-                    let mut selected_mode = self.mode;
-                    egui::ComboBox::from_id_salt("display_mode_select")
-                        .selected_text(self.mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                DisplayMode::List,
-                                DisplayMode::SmallIcons,
-                                DisplayMode::MediumIcons,
-                                DisplayMode::LargeIcons,
-                                DisplayMode::HugeIcons,
-                                DisplayMode::Weight,
-                            ] {
-                                ui.selectable_value(&mut selected_mode, mode, mode.label());
-                            }
-                        });
-                    self.set_display_mode(selected_mode);
+                    ui.label(format!("Элементов: {}", self.entries.len()));
+                    if !self.selected_items.is_empty() {
+                        ui.separator();
+                        ui.label(format!("Выбрано {} элем.", self.selected_items.len()));
+                    }
 
-                    ui.separator();
-                    ui.label("Сортировка:");
-                    let mut selected_criterion = self.sort_criterion;
-                    egui::ComboBox::from_id_salt("sort_criterion_select")
-                        .selected_text(self.sort_criterion.label())
-                        .show_ui(ui, |ui| {
-                            for criterion in [
-                                SortCriterion::Name,
-                                SortCriterion::Created,
-                                SortCriterion::Modified,
-                                SortCriterion::FileType,
-                                SortCriterion::Weight,
-                            ] {
-                                ui.selectable_value(
-                                    &mut selected_criterion,
-                                    criterion,
-                                    criterion.label(),
-                                );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for mode in [DisplayMode::LargeIcons, DisplayMode::List] {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
+                            let tooltip = if mode == DisplayMode::List {
+                                "Список"
+                            } else {
+                                "Большие значки"
+                            };
+                            let response = response.on_hover_text(tooltip);
+                            if response.clicked() {
+                                requested_mode = Some(mode);
                             }
-                        });
-                    self.set_sort_criterion(selected_criterion);
 
-                    let mut selected_direction = self.sort_direction;
-                    egui::ComboBox::from_id_salt("sort_direction_select")
-                        .selected_text(self.sort_direction.label())
-                        .show_ui(ui, |ui| {
-                            for direction in [SortDirection::Ascending, SortDirection::Descending] {
-                                ui.selectable_value(
-                                    &mut selected_direction,
-                                    direction,
-                                    direction.label(),
-                                );
+                            let color = if self.mode == mode {
+                                Color32::from_rgb(160, 195, 230)
+                            } else {
+                                Color32::from_rgb(205, 205, 205)
+                            };
+                            let fill = if self.mode == mode {
+                                Color32::from_rgb(62, 82, 105)
+                            } else if response.hovered() {
+                                Color32::from_rgb(52, 52, 52)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(rect, 2.0, fill);
+                            if mode == DisplayMode::List {
+                                for y in [-5.0, 0.0, 5.0] {
+                                    let start = rect.center() + Vec2::new(-6.0, y);
+                                    let end = rect.center() + Vec2::new(6.0, y);
+                                    ui.painter().line_segment([start, end], (1.5, color));
+                                }
+                            } else {
+                                for x in [-4.0, 4.0] {
+                                    for y in [-4.0, 4.0] {
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_center_size(
+                                                rect.center() + Vec2::new(x, y),
+                                                Vec2::splat(5.0),
+                                            ),
+                                            0.5,
+                                            color,
+                                        );
+                                    }
+                                }
                             }
-                        });
-                    self.set_sort_direction(selected_direction);
-
-                    ui.separator();
-                    ui.label("Группировка:");
-                    let mut selected_grouping = self.grouping;
-                    egui::ComboBox::from_id_salt("grouping_select")
-                        .selected_text(self.grouping.label())
-                        .show_ui(ui, |ui| {
-                            for grouping in [
-                                GroupingCriterion::None,
-                                GroupingCriterion::Name,
-                                GroupingCriterion::FileType,
-                                GroupingCriterion::Weight,
-                            ] {
-                                ui.selectable_value(
-                                    &mut selected_grouping,
-                                    grouping,
-                                    grouping.label(),
-                                );
-                            }
-                        });
-                    self.set_grouping(selected_grouping);
+                        }
+                    });
                 });
             });
+        if let Some(mode) = requested_mode {
+            self.set_display_mode(mode);
+        }
     }
 
     fn show_folder_page(&mut self, ui: &mut egui::Ui) {
@@ -1454,6 +1399,7 @@ impl MyApp {
                                     &mut self.icon_cache,
                                     &entry.path,
                                     true,
+                                    entry.is_hidden,
                                     32.0,
                                     false,
                                 );
@@ -1551,6 +1497,7 @@ impl MyApp {
                                         &mut self.icon_cache,
                                         &entry.path,
                                         true,
+                                        entry.is_hidden,
                                         icon_size,
                                         true,
                                     );
@@ -1620,6 +1567,7 @@ impl MyApp {
                                     &mut self.icon_cache,
                                     &entry.path,
                                     entry.is_dir,
+                                    entry.is_hidden,
                                     20.0,
                                     false,
                                 );
@@ -1708,6 +1656,7 @@ impl MyApp {
                                         &mut self.icon_cache,
                                         &entry.path,
                                         entry.is_dir,
+                                        entry.is_hidden,
                                         icon_size,
                                         true,
                                     );
@@ -2499,7 +2448,7 @@ impl eframe::App for MyApp {
         self.show_title_bar(ui);
 
         self.show_path_bar(ui);
-        self.show_mode_bar(ui);
+        self.show_status_bar(ui);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2722,6 +2671,7 @@ fn draw_item_icon(
     cache: &mut HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
     path: &Path,
     is_dir: bool,
+    is_hidden: bool,
     size: f32,
     preview: bool,
 ) {
@@ -2745,9 +2695,14 @@ fn draw_item_icon(
         });
     if let Some(texture) = texture {
         let icon_size = fit_icon_size(texture.size_vec2(), size);
-        ui.add(egui::Image::new((texture.id(), icon_size)));
+        let tint = if is_hidden {
+            Color32::from_white_alpha(128)
+        } else {
+            Color32::WHITE
+        };
+        ui.add(egui::Image::new((texture.id(), icon_size)).tint(tint));
     } else {
-        paint_fallback_icon(ui, is_dir, size);
+        paint_fallback_icon(ui, is_dir, is_hidden, size);
     }
 }
 
@@ -2759,11 +2714,11 @@ fn fit_icon_size(source_size: Vec2, max_size: f32) -> Vec2 {
     source_size * (max_size / longest_side)
 }
 
-fn paint_fallback_icon(ui: &mut egui::Ui, is_dir: bool, size: f32) {
+fn paint_fallback_icon(ui: &mut egui::Ui, is_dir: bool, is_hidden: bool, size: f32) {
     let scale = size / 24.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if is_dir {
-        let color = Color32::from_rgb(235, 184, 70);
+        let color = icon_opacity(Color32::from_rgb(235, 184, 70), is_hidden);
         ui.painter().rect_filled(
             Rect::from_min_size(
                 rect.min + Vec2::new(2.0, 7.0) * scale,
@@ -2785,17 +2740,31 @@ fn paint_fallback_icon(ui: &mut egui::Ui, is_dir: bool, size: f32) {
             rect.min + Vec2::new(5.0, 2.0) * scale,
             Vec2::new(14.0, 20.0) * scale,
         );
-        ui.painter()
-            .rect_filled(file_rect, scale, Color32::from_rgb(190, 207, 228));
+        ui.painter().rect_filled(
+            file_rect,
+            scale,
+            icon_opacity(Color32::from_rgb(190, 207, 228), is_hidden),
+        );
         for y in [12.0, 16.0, 20.0] {
             ui.painter().line_segment(
                 [
                     rect.min + Vec2::new(8.0, y) * scale,
                     rect.min + Vec2::new(16.0, y) * scale,
                 ],
-                (scale, Color32::from_rgb(105, 127, 154)),
+                (
+                    scale,
+                    icon_opacity(Color32::from_rgb(105, 127, 154), is_hidden),
+                ),
             );
         }
+    }
+}
+
+fn icon_opacity(color: Color32, is_hidden: bool) -> Color32 {
+    if is_hidden {
+        Color32::from_rgba_premultiplied(color.r() / 2, color.g() / 2, color.b() / 2, color.a() / 2)
+    } else {
+        color
     }
 }
 
@@ -2820,6 +2789,7 @@ fn start_page_entries() -> Vec<FileEntry> {
                 created: None,
                 modified: None,
                 is_dir: true,
+                is_hidden: false,
             })
         })
         .collect()
@@ -2948,6 +2918,7 @@ fn start_page_entries() -> Vec<FileEntry> {
         created: None,
         modified: None,
         is_dir: true,
+        is_hidden: false,
     }]
 }
 
@@ -3009,6 +2980,7 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             file_type.is_dir()
         };
         let metadata = item.metadata().ok();
+        let is_hidden = is_hidden_file(&path, metadata.as_ref());
         let created = metadata
             .as_ref()
             .and_then(|metadata| metadata.created().ok());
@@ -3034,6 +3006,7 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             created,
             modified,
             is_dir,
+            is_hidden,
         });
     }
     if with_sizes {
@@ -3085,6 +3058,19 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
     });
     Ok((entries, warnings))
+}
+
+#[cfg(windows)]
+fn is_hidden_file(_path: &Path, metadata: Option<&std::fs::Metadata>) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    metadata.is_some_and(|metadata| metadata.file_attributes() & 0x2 != 0)
+}
+
+#[cfg(not(windows))]
+fn is_hidden_file(path: &Path, _metadata: Option<&std::fs::Metadata>) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
 }
 
 fn directory_size(folder: &Path, warnings: &mut Vec<PathBuf>) -> u64 {
@@ -3918,6 +3904,21 @@ mod tests {
         assert_eq!(shortcut_display_name("archive.tar.gz"), "archive.tar.gz");
     }
 
+    #[test]
+    fn hidden_icon_opacity_is_half() {
+        let color = Color32::from_rgba_unmultiplied(10, 20, 30, 200);
+        assert_eq!(
+            icon_opacity(color, true),
+            Color32::from_rgba_premultiplied(
+                color.r() / 2,
+                color.g() / 2,
+                color.b() / 2,
+                color.a() / 2,
+            )
+        );
+        assert_eq!(icon_opacity(color, false), color);
+    }
+
     fn test_entry(name: &str, is_dir: bool) -> FileEntry {
         FileEntry {
             path: PathBuf::from(name),
@@ -3927,6 +3928,7 @@ mod tests {
             created: None,
             modified: None,
             is_dir,
+            is_hidden: false,
         }
     }
 
@@ -4072,6 +4074,7 @@ mod tests {
                 created: None,
                 modified: None,
                 is_dir: false,
+                is_hidden: false,
             })
             .collect::<Vec<_>>();
         let bounds = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(500.0, 300.0));

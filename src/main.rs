@@ -4628,6 +4628,7 @@ impl MyApp {
                     .or_else(|| tabs.first().copied());
                 if let Some(tab_id) = selected {
                     *selected_tab = Some(tab_id);
+                    self.activate_tab(tab_id);
                 }
                 self.refresh_folder_icon(ui.ctx());
                 let header_height = TAB_BAR_HEIGHT.min(rect.height());

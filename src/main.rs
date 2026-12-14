@@ -372,6 +372,12 @@ struct TabState {
     folder: Option<PathBuf>,
     navigation_history: Vec<Option<PathBuf>>,
     #[serde(default)]
+    selected_items: Vec<PathBuf>,
+    #[serde(default)]
+    selected_path: Option<PathBuf>,
+    #[serde(default)]
+    selection_anchor: Option<PathBuf>,
+    #[serde(default)]
     path_text: String,
     #[serde(default)]
     editing_path: bool,
@@ -385,6 +391,9 @@ impl TabState {
             id: unique_id(),
             folder: None,
             navigation_history: Vec::new(),
+            selected_items: Vec::new(),
+            selected_path: None,
+            selection_anchor: None,
             path_text: String::new(),
             editing_path: false,
             focus_path_input: false,
@@ -425,6 +434,7 @@ enum PaneNode {
         id: u64,
         tabs: Vec<u64>,
         selected_tab: Option<u64>,
+        display_mode: DisplayMode,
     },
     Split {
         id: u64,
@@ -441,6 +451,7 @@ impl PaneNode {
             id,
             tabs: vec![tab_id],
             selected_tab: Some(tab_id),
+            display_mode: DisplayMode::default(),
         }
     }
 
@@ -510,6 +521,7 @@ impl PaneNode {
                 id: 0,
                 tabs: Vec::new(),
                 selected_tab: None,
+                display_mode: DisplayMode::default(),
             },
         )
     }
@@ -520,6 +532,7 @@ impl PaneNode {
                 id,
                 tabs,
                 selected_tab,
+                ..
             } if *id == pane_id => {
                 if !tabs.contains(&tab_id) {
                     tabs.push(tab_id);
@@ -558,6 +571,7 @@ impl PaneNode {
                 id,
                 tabs,
                 selected_tab,
+                ..
             } => {
                 if *id == pane_id && tabs.contains(&tab_id) {
                     *selected_tab = Some(tab_id);
@@ -936,6 +950,9 @@ impl MyApp {
             app.path_text = initial_tab.path_text;
             app.editing_path = initial_tab.editing_path;
             app.focus_path_input = initial_tab.focus_path_input;
+            app.selected_items = initial_tab.selected_items;
+            app.selected = initial_tab.selected_path;
+            app.selection_anchor = initial_tab.selection_anchor;
             app.sync_active_tab();
         }
         app
@@ -949,6 +966,9 @@ impl MyApp {
         {
             tab.folder = self.folder.clone();
             tab.navigation_history = self.navigation_history.clone();
+            tab.selected_items = self.selected_items.clone();
+            tab.selected_path = self.selected.clone();
+            tab.selection_anchor = self.selection_anchor.clone();
             tab.path_text = self.path_text.clone();
             tab.editing_path = self.editing_path;
             tab.focus_path_input = self.focus_path_input;
@@ -970,6 +990,13 @@ impl MyApp {
         } else {
             self.show_this_computer_without_history();
         }
+        self.selected_items = tab.selected_items;
+        self.selected = tab
+            .selected_path
+            .or_else(|| self.selected_items.last().cloned());
+        self.selection_anchor = tab
+            .selection_anchor
+            .or_else(|| self.selected_items.first().cloned());
         self.navigation_history = tab.navigation_history;
         self.path_text = tab.path_text;
         self.editing_path = tab.editing_path;
@@ -2833,16 +2860,18 @@ impl MyApp {
 
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         let mut requested_mode = None;
-        egui::Panel::bottom("status_bar")
-            .exact_size(32.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(30, 30, 30))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)))
-                    .inner_margin(egui::Margin::symmetric(10, 3)),
-            )
-            .show(ui, |ui| {
+        let rect = ui.max_rect();
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(30, 30, 30));
+        ui.painter().rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)),
+            egui::StrokeKind::Inside,
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(10.0, 3.0))),
+            |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(format!("Элементов: {}", self.entries.len()));
                     if !self.selected_items.is_empty() {
@@ -2932,7 +2961,8 @@ impl MyApp {
                         }
                     });
                 });
-            });
+            },
+        );
         if let Some(mode) = requested_mode {
             self.set_display_mode(mode);
         }
@@ -4244,7 +4274,6 @@ impl eframe::App for MyApp {
         self.check_folder_changes();
         self.refresh_folder_icon(&ctx);
         self.show_title_bar(ui);
-        self.show_status_bar(ui);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -4690,6 +4719,7 @@ impl MyApp {
                 id,
                 tabs,
                 selected_tab,
+                display_mode,
             } => {
                 self.pane_rects.push((*id, rect));
                 let selected = selected_tab
@@ -4699,6 +4729,7 @@ impl MyApp {
                     *selected_tab = Some(tab_id);
                     self.activate_tab(tab_id);
                 }
+                self.mode = *display_mode;
                 self.refresh_folder_icon(ui.ctx());
                 let header_height = TAB_BAR_HEIGHT.min(rect.height());
                 let header_rect = Rect::from_min_max(
@@ -4859,20 +4890,30 @@ impl MyApp {
                     });
                     let folder_rect =
                         Rect::from_min_max(egui::pos2(rect.min.x, path_bar_rect.max.y), rect.max);
+                    let status_bar_height = 32.0_f32.min(folder_rect.height());
+                    let status_bar_rect = Rect::from_min_max(
+                        egui::pos2(folder_rect.min.x, folder_rect.max.y - status_bar_height),
+                        folder_rect.max,
+                    );
+                    let folder_content_rect = Rect::from_min_max(
+                        folder_rect.min,
+                        egui::pos2(folder_rect.max.x, status_bar_rect.min.y),
+                    );
                     let left_margin = if self.folder.is_some() { 16.0 } else { 0.0 };
                     let margin_response = (left_margin > 0.0).then(|| {
                         ui.interact(
                             Rect::from_min_max(
-                                folder_rect.min,
-                                folder_rect.min + Vec2::new(left_margin, folder_rect.height()),
+                                folder_content_rect.min,
+                                folder_content_rect.min
+                                    + Vec2::new(left_margin, folder_content_rect.height()),
                             ),
                             ui.make_persistent_id("folder_page_left_margin"),
                             Sense::click(),
                         )
                     });
                     let folder_content_rect = Rect::from_min_max(
-                        folder_rect.min + Vec2::new(left_margin, 0.0),
-                        folder_rect.max,
+                        folder_content_rect.min + Vec2::new(left_margin, 0.0),
+                        folder_content_rect.max,
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(folder_content_rect), |ui| {
                         egui::ScrollArea::horizontal()
@@ -4882,6 +4923,10 @@ impl MyApp {
                                 self.show_folder_page(ui);
                             });
                     });
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(status_bar_rect), |ui| {
+                        self.show_status_bar(ui)
+                    });
+                    *display_mode = self.mode;
                     if margin_response.is_some_and(|response| response.secondary_clicked()) {
                         let background = self.folder.clone().unwrap_or_else(|| {
                             PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
@@ -7409,6 +7454,24 @@ mod tests {
     }
 
     #[test]
+    fn split_panes_keep_independent_display_modes() {
+        let mut panes = PaneNode::leaf(1, 10);
+        assert!(panes.split_with_tab(1, 2, 11, SplitOrientation::Horizontal, false));
+
+        match &mut panes {
+            PaneNode::Split { first, second, .. } => {
+                if let PaneNode::Leaf { display_mode, .. } = first.as_mut() {
+                    *display_mode = DisplayMode::LargeIcons;
+                }
+                if let PaneNode::Leaf { display_mode, .. } = second.as_ref() {
+                    assert!(*display_mode == DisplayMode::default());
+                }
+            }
+            PaneNode::Leaf { .. } => panic!("expected split panes"),
+        }
+    }
+
+    #[test]
     fn reordering_a_tab_changes_only_its_position_in_the_pane() {
         let mut panes = PaneNode::leaf(1, 10);
         assert!(panes.add_tab(1, 11));
@@ -7466,6 +7529,9 @@ mod tests {
             id: 7,
             folder: Some(PathBuf::from(r"C:\Users\alice\Pictures")),
             navigation_history: vec![None, Some(PathBuf::from(r"C:\Users\alice"))],
+            selected_items: vec![PathBuf::from(r"C:\Users\alice\Pictures\photo.jpg")],
+            selected_path: Some(PathBuf::from(r"C:\Users\alice\Pictures\photo.jpg")),
+            selection_anchor: Some(PathBuf::from(r"C:\Users\alice\Pictures\photo.jpg")),
             path_text: r"C:\Users\alice\Pictures".to_owned(),
             editing_path: false,
             focus_path_input: false,
@@ -7476,6 +7542,9 @@ mod tests {
         assert_eq!(restored.id, tab.id);
         assert_eq!(restored.folder, tab.folder);
         assert_eq!(restored.navigation_history, tab.navigation_history);
+        assert_eq!(restored.selected_items, tab.selected_items);
+        assert_eq!(restored.selected_path, tab.selected_path);
+        assert_eq!(restored.selection_anchor, tab.selection_anchor);
     }
 
     #[test]

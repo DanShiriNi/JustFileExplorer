@@ -1526,21 +1526,14 @@ impl MyApp {
         }
     }
 
-    fn show_path_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("path_bar")
-            .exact_size(42.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(30, 30, 30))
-                    .inner_margin(egui::Margin::symmetric(10, 5)),
-            )
+    fn show_path_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(30, 30, 30))
+            .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
-                let sidebar_width = self
-                    .sidebar_width
-                    .clamp(180.0, 500.0)
-                    .min((ui.available_width() + 20.0 - 120.0).max(0.0));
+                ui.set_clip_rect(rect);
+                ui.set_min_size(rect.size() - Vec2::new(20.0, 10.0));
                 ui.horizontal_centered(|ui| {
-                    ui.add_space((sidebar_width + 3.0 - 10.0).max(0.0));
                     let up_width = 36.0;
                     let gap = ui.spacing().item_spacing.x;
                     let path_width = (ui.available_width() - up_width - gap).max(0.0);
@@ -3156,8 +3149,6 @@ impl eframe::App for MyApp {
         self.check_folder_changes();
         self.refresh_folder_icon(&ctx);
         self.show_title_bar(ui);
-
-        self.show_path_bar(ui);
         self.show_status_bar(ui);
         egui::CentralPanel::default()
             .frame(
@@ -3218,22 +3209,34 @@ impl eframe::App for MyApp {
                     sidebar_rect.top()..=sidebar_rect.bottom(),
                     egui::Stroke::new(1.0, Color32::from_rgb(50, 50, 50)),
                 );
+                let path_bar_height = 42.0;
+                let path_bar_rect = Rect::from_min_max(
+                    content_min,
+                    egui::pos2(content_rect.max.x, content_min.y + path_bar_height),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(path_bar_rect), |ui| {
+                    self.show_path_bar(ui, path_bar_rect);
+                });
+                let folder_rect = Rect::from_min_max(
+                    egui::pos2(content_min.x, path_bar_rect.max.y),
+                    content_rect.max,
+                );
                 let left_margin = if self.folder.is_some() { 16.0 } else { 0.0 };
                 let margin_response = (left_margin > 0.0).then(|| {
                     ui.interact(
                         Rect::from_min_max(
-                            content_rect.min,
-                            content_rect.min + Vec2::new(left_margin, content_rect.height()),
+                            folder_rect.min,
+                            folder_rect.min + Vec2::new(left_margin, folder_rect.height()),
                         ),
                         ui.make_persistent_id("folder_page_left_margin"),
                         Sense::click(),
                     )
                 });
-                let folder_rect = Rect::from_min_max(
-                    content_rect.min + Vec2::new(left_margin, 0.0),
-                    content_rect.max,
+                let folder_content_rect = Rect::from_min_max(
+                    folder_rect.min + Vec2::new(left_margin, 0.0),
+                    folder_rect.max,
                 );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(folder_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(folder_content_rect), |ui| {
                     self.show_folder_page(ui)
                 });
                 if margin_response.is_some_and(|response| response.secondary_clicked()) {

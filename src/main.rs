@@ -823,7 +823,17 @@ impl MyApp {
     }
 
     fn open_entry(&mut self, path: PathBuf, is_dir: bool) {
-        if is_dir {
+        if is_windows_shortcut(&path) {
+            if let Some(target) = resolve_windows_shortcut(&path) {
+                if target.is_dir() {
+                    self.open_folder(target);
+                } else {
+                    self.error = open_file_with_default_app(&target).err();
+                }
+            } else {
+                self.error = open_file_with_default_app(&path).err();
+            }
+        } else if is_dir {
             self.open_folder(path);
         } else {
             self.error = open_file_with_default_app(&path).err();
@@ -861,9 +871,8 @@ impl MyApp {
                 .selected
                 .as_ref()
                 .and_then(|selected| self.entries.iter().find(|entry| &entry.path == selected))
-                .filter(|entry| entry.is_dir)
             {
-                self.open_folder(entry.path.clone());
+                self.open_entry(entry.path.clone(), entry.is_dir);
             }
             return;
         }
@@ -1851,7 +1860,7 @@ fn show_entry_name(
     size: [f32; 2],
 ) -> (bool, bool) {
     if rename_target.map(PathBuf::as_path) != Some(path) {
-        let label = egui::Label::new(name)
+        let label = egui::Label::new(shortcut_display_name(name))
             .truncate()
             .selectable(false)
             .halign(text_align);
@@ -2679,7 +2688,9 @@ fn draw_item_icon(
     let texture = cache
         .entry((path.to_path_buf(), preview))
         .or_insert_with(|| {
-            let image = if preview {
+            let image = if is_windows_shortcut(path) {
+                load_windows_shortcut_icon(path).or_else(|| load_shell_icon(path))
+            } else if preview {
                 load_shell_thumbnail(path).or_else(|| load_shell_icon(path))
             } else {
                 load_shell_icon(path)
@@ -2950,7 +2961,13 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
                 continue;
             }
         };
-        let is_dir = file_type.is_dir();
+        let is_dir = if is_windows_shortcut(&path) {
+            resolve_windows_shortcut(&path)
+                .map(|target| target.is_dir())
+                .unwrap_or(false)
+        } else {
+            file_type.is_dir()
+        };
         let metadata = item.metadata().ok();
         let created = metadata
             .as_ref()
@@ -3325,9 +3342,224 @@ fn breadcrumb_subfolders(path: &Path) -> Vec<PathBuf> {
     folders
 }
 
+fn is_windows_shortcut(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+}
+
+fn shortcut_display_name(name: &str) -> &str {
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".lnk") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_shortcut(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::{Interface, GUID, PCWSTR},
+        Win32::{
+            Foundation::HWND,
+            Storage::FileSystem::WIN32_FIND_DATAW,
+            System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+            },
+            UI::Shell::IShellLinkW,
+        },
+    };
+
+    struct ComApartment(bool);
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let wide_path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _apartment = ComApartment(initialized.is_ok());
+        let shell_link: IShellLinkW = CoCreateInstance(
+            &GUID::from_u128(0x00021401_0000_0000_c000_000000000046),
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
+        let persist_file: IPersistFile = shell_link.cast().ok()?;
+        persist_file
+            .Load(PCWSTR(wide_path.as_ptr()), STGM_READ)
+            .ok()?;
+        let _ = shell_link.Resolve(HWND::default(), 0);
+
+        let mut target = [0u16; 32768];
+        let mut find_data = WIN32_FIND_DATAW::default();
+        shell_link.GetPath(&mut target, &mut find_data, 0x2).ok()?;
+
+        let length = target
+            .iter()
+            .position(|character| *character == 0)
+            .unwrap_or(target.len());
+        let target = String::from_utf16_lossy(&target[..length]);
+        if target.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(target))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_windows_shortcut(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(windows)]
 fn load_shell_icon(path: &Path) -> Option<egui::ColorImage> {
     load_shell_image(path, true)
+}
+
+#[cfg(windows)]
+fn load_windows_shortcut_icon(path: &Path) -> Option<egui::ColorImage> {
+    use std::{mem::size_of, os::windows::ffi::OsStrExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Graphics::Gdi::{DeleteObject, HBITMAP},
+            Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+            UI::{
+                Shell::{
+                    SHGetFileInfoW, SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON,
+                },
+                WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
+            },
+        },
+    };
+
+    struct ShellIcon(HICON);
+    impl Drop for ShellIcon {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+
+    struct Bitmap(HBITMAP);
+    impl Drop for Bitmap {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+
+    let wide_path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        let mut shell_info = SHFILEINFOW::default();
+        let result = SHGetFileInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shell_info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_ADDOVERLAYS,
+        );
+        if result == 0 || shell_info.hIcon.is_invalid() {
+            return None;
+        }
+        let icon = ShellIcon(shell_info.hIcon);
+        let mut icon_info = ICONINFO::default();
+        GetIconInfo(icon.0, &mut icon_info).ok()?;
+        if icon_info.hbmColor.is_invalid() {
+            return None;
+        }
+        let color_bitmap = Bitmap(icon_info.hbmColor);
+        let _mask_bitmap = (!icon_info.hbmMask.is_invalid()).then(|| Bitmap(icon_info.hbmMask));
+        color_bitmap_to_image(color_bitmap.0)
+    }
+}
+
+#[cfg(not(windows))]
+fn load_windows_shortcut_icon(_path: &Path) -> Option<egui::ColorImage> {
+    None
+}
+
+#[cfg(windows)]
+fn color_bitmap_to_image(
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+) -> Option<egui::ColorImage> {
+    use std::mem::size_of;
+    use windows::Win32::Graphics::Gdi::{
+        GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS,
+    };
+
+    unsafe {
+        let mut bitmap_info = BITMAP::default();
+        if GetObjectW(
+            bitmap.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut bitmap_info as *mut BITMAP).cast()),
+        ) != size_of::<BITMAP>() as i32
+            || bitmap_info.bmWidth <= 0
+            || bitmap_info.bmHeight <= 0
+        {
+            return None;
+        }
+        let width = bitmap_info.bmWidth as usize;
+        let height = bitmap_info.bmHeight as usize;
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bitmap_info.bmWidth,
+                biHeight: -bitmap_info.bmHeight,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0_u8; width * height * 4];
+        let dc = GetDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let copied = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = ReleaseDC(None, dc);
+        if copied == 0 {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for pixel in bgra.chunks_exact(4) {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [width, height],
+            &rgba,
+        ))
+    }
 }
 
 #[cfg(windows)]
@@ -3638,6 +3870,13 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_display_name_hides_lnk_extension() {
+        assert_eq!(shortcut_display_name("Video.lnk"), "Video");
+        assert_eq!(shortcut_display_name("Документ.LNK"), "Документ");
+        assert_eq!(shortcut_display_name("archive.tar.gz"), "archive.tar.gz");
+    }
 
     fn test_entry(name: &str, is_dir: bool) -> FileEntry {
         FileEntry {

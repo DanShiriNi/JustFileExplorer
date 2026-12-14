@@ -3620,7 +3620,11 @@ impl MyApp {
                     egui::Align2::CENTER_CENTER,
                     &entry.name,
                     egui::FontId::proportional(11.0),
-                    Color32::WHITE,
+                    if selected {
+                        Color32::BLACK
+                    } else {
+                        Color32::WHITE
+                    },
                 );
             }
             response.clone().on_hover_text(format!(

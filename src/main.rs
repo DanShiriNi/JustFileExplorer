@@ -6592,8 +6592,12 @@ fn is_windows_shortcut(path: &Path) -> bool {
 }
 
 fn shortcut_display_name(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".lnk") {
-        &name[..name.len() - 4]
+    let extension_start = name.len().saturating_sub(4);
+    if name
+        .get(extension_start..)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(".lnk"))
+    {
+        &name[..extension_start]
     } else {
         name
     }
@@ -7389,6 +7393,10 @@ mod tests {
         assert_eq!(shortcut_display_name("Video.lnk"), "Video");
         assert_eq!(shortcut_display_name("Документ.LNK"), "Документ");
         assert_eq!(shortcut_display_name("archive.tar.gz"), "archive.tar.gz");
+        assert_eq!(
+            shortcut_display_name("шишелов-2026-10-18-исрпо.dt"),
+            "шишелов-2026-10-18-исрпо.dt"
+        );
     }
 
     #[test]

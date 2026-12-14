@@ -131,6 +131,24 @@ pub(crate) fn show_shell_item(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn show_quick_access_item(
+    path: &Path,
+    selection: MenuSelection,
+) -> Result<Option<Action>, String> {
+    windows::show_quick_access_item(path, selection)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn show_quick_access_item(
+    _path: &Path,
+    _selection: MenuSelection,
+) -> Result<Option<Action>, String> {
+    Err(String::from(
+        "Нативные контекстные меню доступны только в Windows.",
+    ))
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn list_quick_access_folders() -> Result<Vec<QuickAccessFolder>, String> {
     windows::list_quick_access_folders()
 }

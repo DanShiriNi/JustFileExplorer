@@ -186,19 +186,73 @@ pub(super) fn list_quick_access_folders(
             folders.push(crate::context_menu::QuickAccessFolder { name, path });
         }
 
-        folders.sort_by(|left, right| {
-            left.name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.path.cmp(&right.path))
-        });
         folders.dedup_by(|left, right| left.path.eq_ignore_ascii_case(&right.path));
-        if folders.is_empty() {
-            return Err(String::from(
-                "В Быстром доступе не найдено закреплённых папок.",
-            ));
-        }
         Ok(folders)
+    })
+}
+
+pub(super) fn show_quick_access_item(
+    path: &Path,
+    selection: crate::context_menu::MenuSelection,
+) -> Result<Option<crate::context_menu::Action>, String> {
+    let quick_access_name: Vec<u16> = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    with_com(|| unsafe {
+        let quick_access_pidl = parse_display_name(PCWSTR(quick_access_name.as_ptr()))
+            .map_err(|error| format!("Не удалось открыть Быстрый доступ: {error}"))?;
+        let desktop = SHGetDesktopFolder()
+            .map_err(|error| format!("Не удалось получить рабочий стол Windows: {error}"))?;
+        let quick_access =
+            SHBindToObject::<_, _, IShellFolder>(&desktop, quick_access_pidl.0, None).map_err(
+                |error| format!("Не удалось получить содержимое Быстрого доступа: {error}"),
+            )?;
+        let mut items: Option<IEnumIDList> = None;
+        quick_access
+            .EnumObjects(GetForegroundWindow(), SHCONTF_FOLDERS.0 as u32, &mut items)
+            .ok()
+            .map_err(|error| {
+                format!("Не удалось перечислить элементы Быстрого доступа: {error}")
+            })?;
+        let items = items.ok_or_else(|| {
+            String::from("Не удалось получить список элементов Быстрого доступа.")
+        })?;
+
+        loop {
+            let mut child_pidls = [null_mut()];
+            let mut fetched = 0;
+            items
+                .Next(&mut child_pidls, Some(&mut fetched))
+                .ok()
+                .map_err(|error| {
+                    format!("Не удалось прочитать список элементов Быстрого доступа: {error}")
+                })?;
+            if fetched == 0 {
+                return Err(format!(
+                    "Папка «{}» не найдена в Быстром доступе.",
+                    path.display()
+                ));
+            }
+
+            let child_pidl = Pidl(child_pidls[0]);
+            let item: IShellItem =
+                SHCreateItemWithParent(Some(quick_access_pidl.0), &quick_access, child_pidl.0)
+                    .map_err(|error| {
+                        format!("Не удалось прочитать папку из Быстрого доступа: {error}")
+                    })?;
+            let Ok(item_path) = shell_item_display_name(&item, SIGDN_FILESYSPATH) else {
+                continue;
+            };
+            if !item_path.eq_ignore_ascii_case(&path.to_string_lossy()) {
+                continue;
+            }
+
+            let context_menu = quick_access
+                .GetUIObjectOf::<IContextMenu>(GetForegroundWindow(), &[child_pidl.0.cast()], None)
+                .map_err(|error| format!("Не удалось получить контекстное меню: {error}"))?;
+            return show_context_menu(&context_menu, false, path.parent(), selection, false);
+        }
     })
 }
 

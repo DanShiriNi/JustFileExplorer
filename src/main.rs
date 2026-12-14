@@ -1,9 +1,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -67,6 +69,18 @@ struct FileEntry {
     is_hidden: bool,
 }
 
+enum BackgroundResult {
+    Drives(Vec<FileEntry>),
+    SidebarChildren(PathBuf, Vec<PathBuf>),
+    SidebarIcon(PathBuf, Option<egui::ColorImage>),
+    QuickAccess(Result<Vec<context_menu::QuickAccessFolder>, String>),
+}
+
+enum ShellTask {
+    SidebarIcon(PathBuf),
+    QuickAccess,
+}
+
 #[derive(PartialEq, Eq)]
 struct FolderSnapshotEntry {
     path: PathBuf,
@@ -128,6 +142,7 @@ struct MyApp {
     folder: Option<PathBuf>,
     navigation_history: Vec<Option<PathBuf>>,
     entries: Vec<FileEntry>,
+    drive_entries: Vec<FileEntry>,
     folder_snapshot: Vec<FolderSnapshotEntry>,
     last_folder_check: Instant,
     mode: DisplayMode,
@@ -151,6 +166,14 @@ struct MyApp {
     folder_icon_path: Option<PathBuf>,
     folder_icon: Option<egui::TextureHandle>,
     sidebar_expanded: HashMap<String, bool>,
+    sidebar_children_cache: HashMap<PathBuf, (Vec<PathBuf>, Instant)>,
+    sidebar_children_pending: HashSet<PathBuf>,
+    sidebar_icon_pending: HashSet<PathBuf>,
+    sidebar_scan_sender: Sender<PathBuf>,
+    drive_scan_sender: Sender<()>,
+    background_receiver: Receiver<BackgroundResult>,
+    drive_scan_pending: bool,
+    shell_sender: Sender<ShellTask>,
     sidebar_width: f32,
     sidebar_resize_start_width: Option<f32>,
     quick_access_folders: Vec<context_menu::QuickAccessFolder>,
@@ -162,11 +185,67 @@ struct MyApp {
 }
 
 impl MyApp {
-    fn new() -> Self {
-        Self {
+    fn new(ctx: egui::Context) -> Self {
+        let (background_sender, background_receiver) = mpsc::channel::<BackgroundResult>();
+        let (drive_scan_sender, drive_scan_receiver) = mpsc::channel::<()>();
+        let (sidebar_scan_sender, sidebar_scan_receiver) = mpsc::channel::<PathBuf>();
+        let (shell_sender, shell_receiver) = mpsc::channel::<ShellTask>();
+
+        let drive_results = background_sender.clone();
+        let drive_ctx = ctx.clone();
+        thread::spawn(move || {
+            while drive_scan_receiver.recv().is_ok() {
+                if drive_results
+                    .send(BackgroundResult::Drives(start_page_entries()))
+                    .is_err()
+                {
+                    break;
+                }
+                drive_ctx.request_repaint();
+            }
+        });
+
+        let sidebar_results = background_sender.clone();
+        let sidebar_ctx = ctx.clone();
+        thread::spawn(move || {
+            while let Ok(path) = sidebar_scan_receiver.recv() {
+                if sidebar_results
+                    .send(BackgroundResult::SidebarChildren(
+                        path.clone(),
+                        sidebar_child_directories(&path),
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
+                sidebar_ctx.request_repaint();
+            }
+        });
+
+        let shell_ctx = ctx;
+        thread::spawn(move || {
+            while let Ok(task) = shell_receiver.recv() {
+                let result = match task {
+                    ShellTask::SidebarIcon(path) => BackgroundResult::SidebarIcon(
+                        path.clone(),
+                        load_custom_folder_icon(&path).or_else(|| load_shell_icon(&path)),
+                    ),
+                    ShellTask::QuickAccess => {
+                        BackgroundResult::QuickAccess(context_menu::list_quick_access_folders())
+                    }
+                };
+                if background_sender.send(result).is_err() {
+                    break;
+                }
+                shell_ctx.request_repaint();
+            }
+        });
+
+        let mut app = Self {
             folder: None,
             navigation_history: Vec::new(),
-            entries: start_page_entries(),
+            entries: Vec::new(),
+            drive_entries: Vec::new(),
             folder_snapshot: Vec::new(),
             last_folder_check: Instant::now(),
             mode: DisplayMode::default(),
@@ -190,6 +269,14 @@ impl MyApp {
             folder_icon_path: None,
             folder_icon: None,
             sidebar_expanded: HashMap::new(),
+            sidebar_children_cache: HashMap::new(),
+            sidebar_children_pending: HashSet::new(),
+            sidebar_icon_pending: HashSet::new(),
+            sidebar_scan_sender,
+            drive_scan_sender,
+            background_receiver,
+            drive_scan_pending: false,
+            shell_sender,
             sidebar_width: 250.0,
             sidebar_resize_start_width: None,
             quick_access_folders: Vec::new(),
@@ -198,6 +285,97 @@ impl MyApp {
             wsl_distributions_loaded: false,
             error: None,
             scan_warnings: Vec::new(),
+        };
+        app.request_drive_refresh();
+        app
+    }
+
+    fn request_drive_refresh(&mut self) {
+        if self.drive_scan_pending {
+            return;
+        }
+        match self.drive_scan_sender.send(()) {
+            Ok(()) => self.drive_scan_pending = true,
+            Err(error) => {
+                self.error = Some(format!("Не удалось обновить список дисков: {error}"));
+            }
+        }
+    }
+
+    fn request_sidebar_children(&mut self, path: &Path) -> Vec<PathBuf> {
+        let stale = self
+            .sidebar_children_cache
+            .get(path)
+            .is_none_or(|(_, loaded_at)| loaded_at.elapsed() >= Duration::from_secs(30));
+        if stale && self.sidebar_children_pending.insert(path.to_path_buf()) {
+            if let Err(error) = self.sidebar_scan_sender.send(path.to_path_buf()) {
+                self.sidebar_children_pending.remove(path);
+                self.error = Some(format!(
+                    "Не удалось обновить дерево папок {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        self.sidebar_children_cache
+            .get(path)
+            .map(|(children, _)| children.clone())
+            .unwrap_or_default()
+    }
+
+    fn poll_background_results(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.background_receiver.try_recv() {
+            match result {
+                BackgroundResult::Drives(drives) => {
+                    self.drive_scan_pending = false;
+                    if start_page_entries_changed(&self.drive_entries, &drives) {
+                        self.drive_entries = drives;
+                        if self.folder.is_none() {
+                            self.entries = self.drive_entries.clone();
+                            self.sort_entries();
+                            let selected = self.selected.take();
+                            self.selected = selected.filter(|selected| {
+                                self.entries.iter().any(|entry| &entry.path == selected)
+                            });
+                            self.selected_items.retain(|selected| {
+                                self.entries.iter().any(|entry| &entry.path == selected)
+                            });
+                            if self.selected_items.is_empty() {
+                                self.selection_anchor = None;
+                            } else if self
+                                .selection_anchor
+                                .as_ref()
+                                .map(|anchor| {
+                                    !self.selected_items.iter().any(|item| item == anchor)
+                                })
+                                .unwrap_or(true)
+                            {
+                                self.selection_anchor = self.selected_items.first().cloned();
+                            }
+                        }
+                    }
+                }
+                BackgroundResult::SidebarChildren(path, children) => {
+                    self.sidebar_children_pending.remove(&path);
+                    self.sidebar_children_cache
+                        .insert(path, (children, Instant::now()));
+                }
+                BackgroundResult::SidebarIcon(path, image) => {
+                    self.sidebar_icon_pending.remove(&path);
+                    let texture = image.map(|image| {
+                        ctx.load_texture(
+                            format!("sidebar-icon-{}", path.display()),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    self.icon_cache.insert((path, false), texture);
+                }
+                BackgroundResult::QuickAccess(Ok(mut folders)) => {
+                    prioritize_quick_access_folders(&mut folders);
+                    self.quick_access_folders = folders;
+                }
+                BackgroundResult::QuickAccess(Err(error)) => self.error = Some(error),
+            }
         }
     }
 
@@ -268,13 +446,8 @@ impl MyApp {
     fn show_sidebar(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
         if !self.quick_access_loaded {
             self.quick_access_loaded = true;
-            #[cfg(windows)]
-            match context_menu::list_quick_access_folders() {
-                Ok(mut folders) => {
-                    prioritize_quick_access_folders(&mut folders);
-                    self.quick_access_folders = folders;
-                }
-                Err(error) => self.error = Some(error),
+            if let Err(error) = self.shell_sender.send(ShellTask::QuickAccess) {
+                self.error = Some(format!("Не удалось получить Быстрый доступ: {error}"));
             }
         }
 
@@ -312,7 +485,7 @@ impl MyApp {
                                         ui,
                                         &path,
                                         &folder.name,
-                                        0,
+                                        1,
                                         true,
                                         hidden,
                                     ) {
@@ -342,10 +515,10 @@ impl MyApp {
                             PathBuf::from("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
                         if self.sidebar_section(ui, &this_pc, "Этот компьютер", "this-pc", true)
                         {
-                            for entry in start_page_entries() {
+                            for entry in self.drive_entries.clone() {
                                 if is_drive_root(&entry.path) {
                                     if let Some(clicked) =
-                                        self.show_sidebar_tree_item(ui, &entry.path, &entry.name, 0)
+                                        self.show_sidebar_tree_item(ui, &entry.path, &entry.name, 1)
                                     {
                                         navigation_target = Some(clicked);
                                     }
@@ -392,7 +565,7 @@ impl MyApp {
                             for distribution in self.wsl_distributions.clone() {
                                 let path = linux.join(&distribution);
                                 if let Some(clicked) =
-                                    self.show_sidebar_tree_item(ui, &path, &distribution, 0)
+                                    self.show_sidebar_tree_item(ui, &path, &distribution, 1)
                                 {
                                     navigation_target = Some(clicked);
                                 }
@@ -448,7 +621,15 @@ impl MyApp {
             },
         );
         paint_sidebar_chevron(ui, rect, open, true, 0.0);
-        paint_sidebar_icon(ui, &mut self.icon_cache, path, rect, false);
+        paint_sidebar_icon(
+            ui,
+            &mut self.icon_cache,
+            &mut self.sidebar_icon_pending,
+            &self.shell_sender,
+            path,
+            rect,
+            false,
+        );
         ui.painter().text(
             egui::pos2(rect.left() + 46.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -458,6 +639,9 @@ impl MyApp {
         );
         if response.clicked() {
             self.sidebar_expanded.insert(key.to_owned(), !open);
+            if key == "this-pc" {
+                self.show_this_computer();
+            }
         }
         if response.secondary_clicked() {
             self.show_item_context_menu(path.to_path_buf());
@@ -540,6 +724,8 @@ impl MyApp {
         paint_sidebar_icon(
             ui,
             &mut self.icon_cache,
+            &mut self.sidebar_icon_pending,
+            &self.shell_sender,
             path,
             rect.translate(Vec2::new(indent, 0.0)),
             is_hidden,
@@ -566,7 +752,24 @@ impl MyApp {
             paint_sidebar_pin(ui, egui::pos2(label_right + 8.0, rect.center().y));
         }
         if response.secondary_clicked() {
-            self.show_item_context_menu(path.to_path_buf());
+            if pinned {
+                let selection = self.context_menu_selection();
+                match context_menu::show_quick_access_item(path, selection) {
+                    Ok(action) => {
+                        self.handle_context_menu_action(action, Some(path.to_path_buf()));
+                        match context_menu::list_quick_access_folders() {
+                            Ok(mut folders) => {
+                                prioritize_quick_access_folders(&mut folders);
+                                self.quick_access_folders = folders;
+                            }
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            } else {
+                self.show_item_context_menu(path.to_path_buf());
+            }
         }
         if response.clicked() {
             return Some(path.to_path_buf());
@@ -597,7 +800,7 @@ impl MyApp {
         hidden: bool,
     ) -> Option<PathBuf> {
         let children = if depth < 20 {
-            sidebar_child_directories(path)
+            self.request_sidebar_children(path)
         } else {
             Vec::new()
         };
@@ -640,7 +843,8 @@ impl MyApp {
 
     fn show_this_computer_without_history(&mut self) {
         self.folder = None;
-        self.entries = start_page_entries();
+        self.entries = self.drive_entries.clone();
+        self.request_drive_refresh();
         self.folder_snapshot.clear();
         self.last_folder_check = Instant::now();
         self.sort_entries();
@@ -692,32 +896,7 @@ impl MyApp {
         self.last_folder_check = Instant::now();
 
         let Some(folder) = self.folder.clone() else {
-            let entries = start_page_entries();
-            if start_page_entries_changed(&self.entries, &entries) {
-                self.entries = entries;
-                self.sort_entries();
-                let selected = self.selected.take();
-                self.selected = selected
-                    .filter(|selected| self.entries.iter().any(|entry| &entry.path == selected));
-                self.selected_items
-                    .retain(|selected| self.entries.iter().any(|entry| &entry.path == selected));
-                if self.selected_items.is_empty() {
-                    self.selection_anchor = None;
-                } else if self
-                    .selection_anchor
-                    .as_ref()
-                    .map(|anchor| {
-                        !self
-                            .selected_items
-                            .iter()
-                            .any(|selected| selected == anchor)
-                    })
-                    .unwrap_or(true)
-                {
-                    self.selection_anchor = self.selected_items.first().cloned();
-                }
-                self.icon_cache.clear();
-            }
+            self.request_drive_refresh();
             return;
         };
         match read_folder_snapshot(&folder) {
@@ -1083,8 +1262,7 @@ impl MyApp {
                     self.error = None;
                     #[cfg(windows)]
                     {
-                        self.entries = start_page_entries();
-                        self.sort_entries();
+                        self.request_drive_refresh();
                     }
                     self.select_single(source);
                 }
@@ -1576,7 +1754,9 @@ impl MyApp {
                         );
                         egui::Popup::menu(&response).show(|menu_ui| {
                             let children = match &segments[index].target {
-                                NavigationTarget::ThisComputer => start_page_entries()
+                                NavigationTarget::ThisComputer => self
+                                    .drive_entries
+                                    .clone()
                                     .into_iter()
                                     .map(|entry| entry.path)
                                     .collect(),
@@ -1703,6 +1883,12 @@ impl MyApp {
     fn show_folder_page(&mut self, ui: &mut egui::Ui) {
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, error);
+        }
+        if self.folder.is_none() && self.entries.is_empty() && self.drive_scan_pending {
+            ui.centered_and_justified(|ui| {
+                ui.label("Загрузка дисков...");
+            });
+            return;
         }
         if !self.scan_warnings.is_empty() {
             ui.colored_label(
@@ -2792,6 +2978,7 @@ impl eframe::App for MyApp {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.request_repaint_after(Duration::from_millis(500));
+        self.poll_background_results(&ctx);
         self.handle_file_navigation_keys(ui);
         let (egui_copy, egui_cut, egui_paste) = ui.input(|input| {
             let shortcut = input.modifiers.ctrl || input.modifiers.command;
@@ -2886,8 +3073,7 @@ impl eframe::App for MyApp {
                 if let Some(folder) = self.folder.clone() {
                     self.open_folder(folder);
                 } else {
-                    self.entries = start_page_entries();
-                    self.sort_entries();
+                    self.request_drive_refresh();
                 }
             } else {
                 let mut failures = Vec::new();
@@ -2924,8 +3110,7 @@ impl eframe::App for MyApp {
                 if let Some(folder) = self.folder.clone() {
                     self.open_folder(folder);
                 } else {
-                    self.entries = start_page_entries();
-                    self.sort_entries();
+                    self.request_drive_refresh();
                 }
                 if !failures.is_empty() {
                     self.error = Some(format!("Не удалось удалить:\n{}", failures.join("\n")));
@@ -3615,27 +3800,26 @@ fn sidebar_row_rect(ui: &mut egui::Ui, height: f32, content_width: f32) -> Rect 
 fn paint_sidebar_icon(
     ui: &egui::Ui,
     cache: &mut HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
+    pending: &mut HashSet<PathBuf>,
+    sender: &Sender<ShellTask>,
     path: &Path,
     row_rect: Rect,
     is_hidden: bool,
 ) {
     let cache_path = path.to_path_buf();
-    let texture = cache.entry((cache_path.clone(), false)).or_insert_with(|| {
-        load_custom_folder_icon(path)
-            .or_else(|| load_shell_icon(path))
-            .map(|image| {
-                ui.ctx().load_texture(
-                    format!("sidebar-icon-{}", cache_path.display()),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                )
-            })
-    });
+    if !cache.contains_key(&(cache_path.clone(), false)) && pending.insert(cache_path.clone()) {
+        if sender
+            .send(ShellTask::SidebarIcon(cache_path.clone()))
+            .is_err()
+        {
+            pending.remove(&cache_path);
+        }
+    }
     let icon_rect = Rect::from_center_size(
         egui::pos2(row_rect.left() + 34.0, row_rect.center().y),
         Vec2::splat(16.0),
     );
-    if let Some(texture) = texture {
+    if let Some(Some(texture)) = cache.get(&(cache_path, false)) {
         ui.painter().image(
             texture.id(),
             icon_rect,
@@ -4837,7 +5021,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|creation_context| {
             egui_extras::install_image_loaders(&creation_context.egui_ctx);
-            Ok(Box::new(MyApp::new()))
+            Ok(Box::new(MyApp::new(creation_context.egui_ctx.clone())))
         }),
     )
 }
@@ -4949,7 +5133,7 @@ mod tests {
 
     #[test]
     fn sorts_files_by_type_and_then_name() {
-        let mut app = MyApp::new();
+        let mut app = MyApp::new(egui::Context::default());
         app.entries = vec![
             test_entry("b.txt", false),
             test_entry("z.rs", false),
@@ -4970,7 +5154,7 @@ mod tests {
 
     #[test]
     fn sorts_this_computer_drives_by_drive_letter_not_volume_name() {
-        let mut app = MyApp::new();
+        let mut app = MyApp::new(egui::Context::default());
         app.entries = vec![
             test_entry("D:\\", true),
             test_entry("C:\\", true),
@@ -4992,7 +5176,7 @@ mod tests {
 
     #[test]
     fn grouping_keeps_matching_types_together() {
-        let mut app = MyApp::new();
+        let mut app = MyApp::new(egui::Context::default());
         app.entries = vec![
             test_entry("a.txt", false),
             test_entry("z.rs", false),

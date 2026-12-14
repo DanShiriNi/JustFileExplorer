@@ -379,6 +379,19 @@ struct TabState {
     focus_path_input: bool,
 }
 
+impl TabState {
+    fn this_computer() -> Self {
+        Self {
+            id: unique_id(),
+            folder: None,
+            navigation_history: Vec::new(),
+            path_text: String::new(),
+            editing_path: false,
+            focus_path_input: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplitOrientation {
     Vertical,
@@ -674,6 +687,7 @@ struct MyApp {
     tabs: Vec<TabState>,
     pane_root: PaneNode,
     active_tab_id: u64,
+    close_window_requested: bool,
     focused_pane_id: u64,
     pane_rects: Vec<(u64, Rect)>,
     pane_header_rects: Vec<(u64, Rect)>,
@@ -741,6 +755,7 @@ struct MyApp {
     settings_open_shared: Arc<AtomicBool>,
     convert_size_units_shared: Arc<AtomicBool>,
     calculate_folder_sizes_shared: Arc<AtomicBool>,
+    close_window_on_last_tab_shared: Arc<AtomicBool>,
     quick_access_folders: Vec<context_menu::QuickAccessFolder>,
     quick_access_loaded: bool,
     wsl_distributions: Vec<String>,
@@ -809,14 +824,7 @@ impl MyApp {
         });
 
         let is_transferred_tab = transferred_tab.is_some();
-        let initial_tab = transferred_tab.unwrap_or_else(|| TabState {
-            id: unique_id(),
-            folder: None,
-            navigation_history: Vec::new(),
-            path_text: String::new(),
-            editing_path: false,
-            focus_path_input: false,
-        });
+        let initial_tab = transferred_tab.unwrap_or_else(TabState::this_computer);
         let initial_tab_id = initial_tab.id;
         let initial_pane_id = unique_id();
         let (ipc, ipc_error) = match IpcBus::new() {
@@ -830,6 +838,7 @@ impl MyApp {
             tabs: vec![initial_tab.clone()],
             pane_root: PaneNode::leaf(initial_pane_id, initial_tab_id),
             active_tab_id: initial_tab_id,
+            close_window_requested: false,
             focused_pane_id: initial_pane_id,
             pane_rects: Vec::new(),
             pane_header_rects: Vec::new(),
@@ -901,6 +910,7 @@ impl MyApp {
             settings_open_shared: Arc::new(AtomicBool::new(false)),
             convert_size_units_shared: Arc::new(AtomicBool::new(true)),
             calculate_folder_sizes_shared: Arc::new(AtomicBool::new(false)),
+            close_window_on_last_tab_shared: Arc::new(AtomicBool::new(false)),
             quick_access_folders: Vec::new(),
             quick_access_loaded: false,
             wsl_distributions: Vec::new(),
@@ -969,20 +979,7 @@ impl MyApp {
 
     fn add_tab(&mut self, pane_id: u64) {
         self.sync_active_tab();
-        let source_tab = self
-            .selected_tab_in_pane(pane_id)
-            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id));
-        let folder = source_tab.and_then(|tab| tab.folder.clone());
-        let tab = TabState {
-            id: unique_id(),
-            path_text: folder
-                .as_ref()
-                .map_or_else(String::new, |path| path.display().to_string()),
-            folder,
-            navigation_history: Vec::new(),
-            editing_path: false,
-            focus_path_input: false,
-        };
+        let tab = TabState::this_computer();
         let tab_id = tab.id;
         self.tabs.push(tab);
         self.pane_root.add_tab(pane_id, tab_id);
@@ -992,6 +989,21 @@ impl MyApp {
 
     fn close_tab(&mut self, tab_id: u64) {
         if self.tabs.len() <= 1 {
+            if self.close_window_on_last_tab_shared.load(Ordering::Relaxed) {
+                self.close_window_requested = true;
+            } else if self.tabs.iter().any(|tab| tab.id == tab_id) {
+                let replacement = TabState::this_computer();
+                let replacement_id = replacement.id;
+                self.sync_active_tab();
+                self.pane_root.remove_tab(tab_id);
+                self.tabs.retain(|tab| tab.id != tab_id);
+                self.tabs.push(replacement);
+                self.pane_root = PaneNode::leaf(unique_id(), replacement_id);
+                self.focused_pane_id = self.pane_root.first_leaf_id().unwrap_or(self.focused_pane_id);
+                self.active_tab_id = replacement_id;
+                self.navigation_history.clear();
+                self.show_this_computer_without_history();
+            }
             return;
         }
         self.sync_active_tab();
@@ -4480,6 +4492,10 @@ impl eframe::App for MyApp {
                         TabAction::Close(tab_id) => self.close_tab(tab_id),
                     }
                 }
+                if self.close_window_requested {
+                    self.close_window_requested = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 if let Some(path) = sidebar_target {
                     let shell_path = path.to_string_lossy();
                     if shell_path
@@ -5145,14 +5161,7 @@ impl MyApp {
         self.pane_root.remove_tab(tab_id);
         self.tabs.retain(|tab| tab.id != tab_id);
         if self.tabs.is_empty() {
-            let replacement = TabState {
-                id: unique_id(),
-                folder: None,
-                navigation_history: Vec::new(),
-                path_text: String::new(),
-                editing_path: false,
-                focus_path_input: false,
-            };
+            let replacement = TabState::this_computer();
             self.active_tab_id = replacement.id;
             self.tabs.push(replacement);
             self.pane_root = PaneNode::leaf(unique_id(), self.active_tab_id);
@@ -5360,10 +5369,12 @@ impl MyApp {
         let file_info_visible = Arc::clone(&self.file_info_visible_shared);
         let convert_size_units = Arc::clone(&self.convert_size_units_shared);
         let calculate_folder_sizes = Arc::clone(&self.calculate_folder_sizes_shared);
+        let close_window_on_last_tab =
+            Arc::clone(&self.close_window_on_last_tab_shared);
         let viewport = egui::ViewportBuilder::default()
             .with_title("Настройки")
-            .with_inner_size([360.0, 250.0])
-            .with_min_inner_size([360.0, 250.0])
+            .with_inner_size([360.0, 310.0])
+            .with_min_inner_size([360.0, 310.0])
             .with_resizable(false);
 
         ctx.show_viewport_deferred(
@@ -5403,6 +5414,22 @@ impl MyApp {
                             .changed()
                         {
                             calculate_folder_sizes.store(calculate_folders, Ordering::Relaxed);
+                        }
+                        ui.add_space(12.0);
+                        ui.label("При закрытии всех вкладок:");
+                        let mut close_window = close_window_on_last_tab.load(Ordering::Relaxed);
+                        let keep_this_pc = ui.radio_value(
+                            &mut close_window,
+                            false,
+                            "оставить 1 открытую вкладку «Этот компьютер»",
+                        );
+                        let close_app = ui.radio_value(
+                            &mut close_window,
+                            true,
+                            "закрыть окно",
+                        );
+                        if keep_this_pc.changed() || close_app.changed() {
+                            close_window_on_last_tab.store(close_window, Ordering::Relaxed);
                         }
                     });
             },
@@ -7369,6 +7396,15 @@ mod tests {
 
         assert_eq!(MyApp::tab_insertion_index(&rects, 1, 10, 160.0), 1);
         assert_eq!(MyApp::tab_insertion_index(&rects, 1, 10, 280.0), 2);
+    }
+
+    #[test]
+    fn new_folder_tab_starts_at_this_computer() {
+        let tab = TabState::this_computer();
+
+        assert!(tab.folder.is_none());
+        assert!(tab.navigation_history.is_empty());
+        assert!(tab.path_text.is_empty());
     }
 
     #[test]

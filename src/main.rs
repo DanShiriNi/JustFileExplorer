@@ -1997,9 +1997,13 @@ fn start_page_entries() -> Vec<FileEntry> {
                 return None;
             }
             let space = disk_space(&path);
+            let name = drive_volume_name(&path)
+                .filter(|name| !name.is_empty())
+                .map(|name| format!("{name} ({drive}:)"))
+                .unwrap_or_else(|| format!("Диск ({drive}:)"));
             Some(FileEntry {
                 path,
-                name: format!("Диск ({drive}:)"),
+                name,
                 size: space.map(|(used, _)| used),
                 total_size: space.map(|(_, total)| total),
                 created: None,
@@ -2008,6 +2012,33 @@ fn start_page_entries() -> Vec<FileEntry> {
             })
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn drive_volume_name(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetVolumeInformationW};
+
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut name = vec![0_u16; 256];
+    unsafe {
+        GetVolumeInformationW(
+            PCWSTR(path.as_ptr()),
+            Some(name.as_mut_slice()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+    }
+    let len = name.iter().position(|character| *character == 0).unwrap_or(name.len());
+    let name = String::from_utf16_lossy(&name[..len]);
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(windows)]
@@ -2301,17 +2332,32 @@ fn format_size(size: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+fn format_disk_size(size: u64) -> String {
+    const UNITS: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+    let mut value = size as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit >= 3 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn show_drive_usage(ui: &mut egui::Ui, entry: &FileEntry) {
     match (entry.size, entry.total_size) {
         (Some(used), Some(total)) if total > 0 => {
             let fraction = used as f32 / total as f32;
-            ui.add(
-                egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).text(format!(
-                    "{} / {}",
-                    format_size(used),
-                    format_size(total)
-                )),
-            );
+            let free = total.saturating_sub(used);
+            ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).animate(false));
+            ui.label(format!(
+                "{} свободно из {}",
+                format_disk_size(free),
+                format_disk_size(total)
+            ));
         }
         _ => {
             ui.colored_label(Color32::GRAY, "Ёмкость недоступна");

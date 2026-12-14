@@ -2923,7 +2923,7 @@ impl MyApp {
                             } else if mode == DisplayMode::Weight {
                                 let center = rect.center();
                                 ui.painter().rect_filled(
-                                    egui::Rect::from_min_max(
+                                    Rect::from_min_max(
                                         center + Vec2::new(-7.0, -7.0),
                                         center + Vec2::new(2.0, 7.0),
                                     ),
@@ -2931,7 +2931,7 @@ impl MyApp {
                                     color,
                                 );
                                 ui.painter().rect_filled(
-                                    egui::Rect::from_min_max(
+                                    Rect::from_min_max(
                                         center + Vec2::new(3.0, -7.0),
                                         center + Vec2::new(7.0, -1.0),
                                     ),
@@ -2939,7 +2939,7 @@ impl MyApp {
                                     color,
                                 );
                                 ui.painter().rect_filled(
-                                    egui::Rect::from_min_max(
+                                    Rect::from_min_max(
                                         center + Vec2::new(3.0, 0.0),
                                         center + Vec2::new(7.0, 7.0),
                                     ),
@@ -2950,7 +2950,7 @@ impl MyApp {
                                 for x in [-4.0, 4.0] {
                                     for y in [-4.0, 4.0] {
                                         ui.painter().rect_filled(
-                                            egui::Rect::from_center_size(
+                                            Rect::from_center_size(
                                                 rect.center() + Vec2::new(x, y),
                                                 Vec2::splat(5.0),
                                             ),
@@ -3369,14 +3369,14 @@ impl MyApp {
                                     egui::Align2::LEFT_CENTER,
                                     format_modified_time(entry.modified),
                                     egui::FontId::proportional(13.0),
-                                    egui::Color32::GRAY,
+                                    Color32::GRAY,
                                 );
                                 ui.painter().text(
                                     egui::pos2(base_x + row_width * 0.68 + 8.0, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     format_file_type(&entry),
                                     egui::FontId::proportional(13.0),
-                                    egui::Color32::GRAY,
+                                    Color32::GRAY,
                                 );
                                 ui.painter().text(
                                     egui::pos2(base_x + row_width - 8.0, rect.center().y),
@@ -3386,7 +3386,7 @@ impl MyApp {
                                         .map(|size| format_size(size, self.convert_size_units))
                                         .unwrap_or_else(|| String::from("-")),
                                     egui::FontId::proportional(13.0),
-                                    egui::Color32::GRAY,
+                                    Color32::GRAY,
                                 );
                             });
                         },
@@ -3990,7 +3990,7 @@ fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<()
 
 #[cfg(not(windows))]
 fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<(), String> {
-    std::process::Command::new(command)
+    Command::new(command)
         .current_dir(working_dir)
         .spawn()
         .map(|_| ())
@@ -3999,7 +3999,7 @@ fn open_command_with_working_dir(command: &str, working_dir: &Path) -> Result<()
 
 #[cfg(target_os = "macos")]
 fn open_file_with_default_app(path: &Path) -> Result<(), String> {
-    std::process::Command::new("open")
+    Command::new("open")
         .arg(path)
         .spawn()
         .map(|_| ())
@@ -4008,7 +4008,7 @@ fn open_file_with_default_app(path: &Path) -> Result<(), String> {
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn open_file_with_default_app(path: &Path) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
+    Command::new("xdg-open")
         .arg(path)
         .spawn()
         .map(|_| ())
@@ -5935,13 +5935,13 @@ fn read_folder(
             .filter(|(_, entry)| entry.is_dir)
             .map(|(index, entry)| (index, entry.path.clone()))
             .collect::<Vec<_>>();
-        let worker_count = std::thread::available_parallelism()
+        let worker_count = thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .min(directories.len());
         if worker_count > 0 {
             let next_directory = AtomicUsize::new(0);
-            let results = std::thread::scope(|scope| {
+            let results = thread::scope(|scope| {
                 let workers = (0..worker_count)
                     .map(|_| {
                         scope.spawn(|| {
@@ -6174,7 +6174,7 @@ fn prioritize_quick_access_folders(folders: &mut [context_menu::QuickAccessFolde
 
 #[cfg(windows)]
 fn list_wsl_distributions() -> Result<Vec<String>, String> {
-    let output = std::process::Command::new("wsl.exe")
+    let output = Command::new("wsl.exe")
         .args(["--list", "--quiet"])
         .output()
         .map_err(|error| format!("Не удалось получить список дистрибутивов WSL: {error}"))?;
@@ -7633,8 +7633,8 @@ mod tests {
 
     #[test]
     fn file_sizes_are_loaded_without_folder_size_calculation() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .expect("system clock should be after UNIX epoch")
             .as_nanos();
         let folder = std::env::temp_dir().join(format!(

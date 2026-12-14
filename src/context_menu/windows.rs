@@ -118,19 +118,6 @@ fn is_drive_root(path: &Path) -> bool {
     )
 }
 
-pub(super) fn show_shell_item(
-    parsing_name: &str,
-    selection: crate::context_menu::MenuSelection,
-) -> Result<Option<crate::context_menu::Action>, String> {
-    let wide_name: Vec<u16> = parsing_name.encode_utf16().chain(Some(0)).collect();
-    with_com(|| unsafe {
-        let item_pidl = parse_display_name(PCWSTR(wide_name.as_ptr())).map_err(|error| {
-            format!("Не удалось открыть элемент оболочки «{parsing_name}»: {error}")
-        })?;
-        show_item_pidl(&item_pidl, false, None, selection)
-    })
-}
-
 pub(super) fn list_quick_access_folders(
 ) -> Result<Vec<crate::context_menu::QuickAccessFolder>, String> {
     let quick_access_name: Vec<u16> = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"

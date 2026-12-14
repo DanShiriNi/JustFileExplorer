@@ -445,6 +445,7 @@ struct MyApp {
     device_state: DeviceState,
     local_tab_drag: Option<u64>,
     active_tab_drag: bool,
+    external_tab_drag_pos: Option<egui::Pos2>,
     pending_tab_actions: Vec<TabAction>,
     calibrated_origin_px: [i32; 2],
     folder: Option<PathBuf>,
@@ -586,6 +587,7 @@ impl MyApp {
             device_state: DeviceState::new(),
             local_tab_drag: None,
             active_tab_drag: false,
+            external_tab_drag_pos: None,
             pending_tab_actions: Vec::new(),
             calibrated_origin_px: [0, 0],
             folder: None,
@@ -4210,7 +4212,10 @@ impl MyApp {
                 });
                 self.sync_active_tab();
                 if self.active_tab_drag {
-                    if let Some(pointer) = ui.ctx().input(|input| input.pointer.latest_pos()) {
+                    let pointer = self
+                        .external_tab_drag_pos
+                        .or_else(|| ui.ctx().input(|input| input.pointer.latest_pos()));
+                    if let Some(pointer) = pointer {
                         if rect.contains(pointer) {
                             let over_header = header_rect.contains(pointer);
                             ui.painter().rect(
@@ -4279,6 +4284,7 @@ impl MyApp {
         let mut delivered = Vec::new();
         let mut remove_local = None;
         let mut local_drop = None;
+        let mut external_drag_pos = None;
         let mut drag_is_active = false;
         let state_result =
             ipc.with_state(|state| {
@@ -4353,6 +4359,11 @@ impl MyApp {
                         }
                     } else if now.saturating_sub(drag.updated_at) > IPC_STALE_TIMEOUT_MS {
                         state.active_drag = None;
+                    } else {
+                        external_drag_pos = Some(egui::pos2(
+                            (drag.cursor[0] - window_rect[0]) as f32 / ppp,
+                            (drag.cursor[1] - window_rect[1]) as f32 / ppp,
+                        ));
                     }
                 }
                 drag_is_active = state.active_drag.is_some();
@@ -4366,6 +4377,7 @@ impl MyApp {
             self.local_tab_drag = None;
         }
         self.active_tab_drag = drag_is_active;
+        self.external_tab_drag_pos = external_drag_pos;
 
         if let Some(tab_id) = remove_local {
             self.remove_transferred_tab(tab_id);

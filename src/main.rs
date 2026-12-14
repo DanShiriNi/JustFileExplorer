@@ -733,6 +733,7 @@ struct MyApp {
     selected_items: Vec<PathBuf>,
     selection_anchor: Option<PathBuf>,
     selection_drag_start: Option<egui::Pos2>,
+    selection_drag_pane_id: Option<u64>,
     selection_item_rects: Vec<(PathBuf, Rect)>,
     clipboard_paths: Vec<PathBuf>,
     clipboard_cut: bool,
@@ -887,6 +888,7 @@ impl MyApp {
             selected_items: Vec::new(),
             selection_anchor: None,
             selection_drag_start: None,
+            selection_drag_pane_id: None,
             selection_item_rects: Vec::new(),
             clipboard_paths: Vec::new(),
             clipboard_cut: false,
@@ -2968,7 +2970,7 @@ impl MyApp {
         }
     }
 
-    fn show_folder_page(&mut self, ui: &mut egui::Ui) {
+    fn show_folder_page(&mut self, ui: &mut egui::Ui, pane_id: u64) {
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, error);
         }
@@ -3017,34 +3019,39 @@ impl MyApp {
                     .press_origin()
                     .or_else(|| input.pointer.interact_pos())
             });
+            self.selection_drag_pane_id = Some(pane_id);
         }
-        if let Some(start) = self.selection_drag_start {
-            let (pointer_pos, primary_down) =
-                ui.input(|input| (input.pointer.interact_pos(), input.pointer.primary_down()));
-            if let Some(pointer_pos) = pointer_pos {
-                let selection_rect = Rect::from_two_pos(start, pointer_pos);
-                self.selected_items = self
-                    .selection_item_rects
-                    .iter()
-                    .filter(|(_, item_rect)| selection_rect.intersects(*item_rect))
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                self.selected = self.selected_items.last().cloned();
-                self.selection_anchor = self.selected_items.first().cloned();
-                ui.painter().rect_filled(
-                    selection_rect,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(33, 150, 243, 80),
-                );
-                ui.painter().rect_stroke(
-                    selection_rect,
-                    0.0,
-                    egui::Stroke::new(1.0, Color32::from_rgb(0, 153, 255)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if !primary_down {
-                self.selection_drag_start = None;
+        if self.selection_drag_pane_id == Some(pane_id) {
+            if let Some(start) = self.selection_drag_start {
+                let (pointer_pos, primary_down) =
+                    ui.input(|input| (input.pointer.interact_pos(), input.pointer.primary_down()));
+                if let Some(pointer_pos) = pointer_pos {
+                    let selection_rect =
+                        Rect::from_two_pos(start, pointer_pos).intersect(ui.clip_rect());
+                    self.selected_items = self
+                        .selection_item_rects
+                        .iter()
+                        .filter(|(_, item_rect)| selection_rect.intersects(*item_rect))
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    self.selected = self.selected_items.last().cloned();
+                    self.selection_anchor = self.selected_items.first().cloned();
+                    ui.painter().rect_filled(
+                        selection_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(33, 150, 243, 80),
+                    );
+                    ui.painter().rect_stroke(
+                        selection_rect,
+                        0.0,
+                        egui::Stroke::new(1.0, Color32::from_rgb(0, 153, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if !primary_down {
+                    self.selection_drag_start = None;
+                    self.selection_drag_pane_id = None;
+                }
             }
         }
         if !item_context_menu_opened && background_response.secondary_clicked() {
@@ -4920,7 +4927,7 @@ impl MyApp {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width().max(640.0));
-                                self.show_folder_page(ui);
+                                self.show_folder_page(ui, *id);
                             });
                     });
                     ui.scope_builder(egui::UiBuilder::new().max_rect(status_bar_rect), |ui| {

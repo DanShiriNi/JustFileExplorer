@@ -288,6 +288,13 @@ struct FileEntry {
     is_hidden: bool,
 }
 
+#[derive(Clone, Default)]
+struct MediaInfo {
+    duration_seconds: Option<u64>,
+    video_resolution: Option<(u32, u32)>,
+    bitrate_kbps: Option<u64>,
+}
+
 enum BackgroundResult {
     Drives(Vec<FileEntry>),
     SidebarChildren(PathBuf, Vec<PathBuf>),
@@ -686,6 +693,7 @@ struct MyApp {
     rename_name: String,
     rename_focus_pending: bool,
     icon_cache: HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
+    media_info_cache: HashMap<PathBuf, MediaInfo>,
     editing_path: bool,
     focus_path_input: bool,
     path_text: String,
@@ -835,6 +843,7 @@ impl MyApp {
             rename_name: String::new(),
             rename_focus_pending: false,
             icon_cache: HashMap::new(),
+            media_info_cache: HashMap::new(),
             editing_path: false,
             focus_path_input: false,
             path_text: String::new(),
@@ -1931,6 +1940,34 @@ impl MyApp {
                                 "Размер",
                                 &format_size(size, self.convert_size_units),
                             );
+                        }
+                        if !entry.is_dir && is_media_file(&entry.path) {
+                            let media_info =
+                                if let Some(info) = self.media_info_cache.get(&entry.path) {
+                                    info.clone()
+                                } else {
+                                    let info = platform_media_info(&entry.path);
+                                    self.media_info_cache
+                                        .insert(entry.path.clone(), info.clone());
+                                    info
+                                };
+                            if let Some(seconds) = media_info.duration_seconds {
+                                file_info_detail_row(
+                                    ui,
+                                    "Длительность",
+                                    &format_media_duration(seconds),
+                                );
+                            }
+                            if let Some((width, height)) = media_info.video_resolution {
+                                file_info_detail_row(
+                                    ui,
+                                    "Разрешение",
+                                    &format!("{width} × {height}"),
+                                );
+                            }
+                            if let Some(kbps) = media_info.bitrate_kbps {
+                                file_info_detail_row(ui, "Битрейт", &format!("{kbps} кбит/с"));
+                            }
                         }
                         file_info_detail_row(
                             ui,
@@ -5911,6 +5948,198 @@ fn format_file_type(entry: &FileEntry) -> String {
         .filter(|extension| !extension.is_empty())
         .map(|extension| extension.to_uppercase())
         .unwrap_or_else(|| String::from("Файл"))
+}
+
+fn format_media_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+fn is_media_file(path: &Path) -> bool {
+    const MEDIA_EXTENSIONS: &[&str] = &[
+        "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "flv", "mpeg", "mpg", "ts", "m2ts",
+        "vob", "3gp", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma",
+    ];
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            let extension = extension.to_ascii_lowercase();
+            MEDIA_EXTENSIONS.contains(&extension.as_str())
+        })
+        .unwrap_or(false)
+}
+
+fn parse_json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    value.and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    })
+}
+
+fn parse_json_u32(value: Option<&serde_json::Value>) -> Option<u32> {
+    parse_json_u64(value).and_then(|value| u32::try_from(value).ok())
+}
+
+fn platform_media_info(path: &Path) -> MediaInfo {
+    let native_info = platform_media_info_shell(path);
+    if native_info.duration_seconds.is_some()
+        || native_info.video_resolution.is_some()
+        || native_info.bitrate_kbps.is_some()
+    {
+        if native_info.duration_seconds.is_some()
+            && (native_info.video_resolution.is_some() || native_info.bitrate_kbps.is_some())
+        {
+            return native_info;
+        }
+    }
+
+    let output = Command::new("ffprobe")
+        .arg("-v")
+        .arg("error")
+        .arg("-show_entries")
+        .arg("format=duration,bit_rate:stream=codec_type,width,height,bit_rate")
+        .arg("-of")
+        .arg("json")
+        .arg(path)
+        .output();
+    let Ok(output) = output else {
+        return native_info;
+    };
+    if !output.status.success() {
+        return native_info;
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return native_info;
+    };
+
+    let format = json.get("format");
+    let duration_seconds = format
+        .and_then(|value| value.get("duration"))
+        .and_then(|value| value.as_str())
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.floor() as u64);
+
+    let mut video_resolution = None;
+    let mut stream_bitrate = None;
+    if let Some(streams) = json.get("streams").and_then(|value| value.as_array()) {
+        for stream in streams {
+            if video_resolution.is_none()
+                && stream.get("codec_type").and_then(|value| value.as_str()) == Some("video")
+            {
+                let width = parse_json_u32(stream.get("width"));
+                let height = parse_json_u32(stream.get("height"));
+                video_resolution = width
+                    .zip(height)
+                    .filter(|(width, height)| *width > 0 && *height > 0);
+            }
+            if stream_bitrate.is_none() {
+                stream_bitrate = parse_json_u64(stream.get("bit_rate"));
+            }
+        }
+    }
+
+    let bitrate_bps = format
+        .and_then(|value| value.get("bit_rate"))
+        .and_then(|value| parse_json_u64(Some(value)))
+        .or(stream_bitrate);
+    let bitrate_kbps = bitrate_bps.map(|bps| (bps + 500) / 1000);
+
+    MediaInfo {
+        duration_seconds: native_info.duration_seconds.or(duration_seconds),
+        video_resolution: native_info.video_resolution.or(video_resolution),
+        bitrate_kbps: native_info.bitrate_kbps.or(bitrate_kbps),
+    }
+}
+
+#[cfg(windows)]
+fn platform_media_info_shell(path: &Path) -> MediaInfo {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
+
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Storage::EnhancedStorage::{
+                PKEY_Audio_EncodingBitrate, PKEY_Media_Duration, PKEY_Video_EncodingBitrate,
+                PKEY_Video_FrameHeight, PKEY_Video_FrameWidth,
+            },
+            System::Com::{CoInitializeEx, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED},
+            UI::Shell::PropertiesSystem::{
+                IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_DEFAULT,
+            },
+        },
+    };
+
+    struct ComApartment(bool);
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _apartment = ComApartment(initialized.is_ok());
+        if initialized.is_err() {
+            return MediaInfo::default();
+        }
+
+        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let Ok(store) = SHGetPropertyStoreFromParsingName::<_, Option<&IBindCtx>, IPropertyStore>(
+            PCWSTR(wide_path.as_ptr()),
+            None,
+            GPS_DEFAULT,
+        ) else {
+            return MediaInfo::default();
+        };
+
+        let duration = store
+            .GetValue(&PKEY_Media_Duration)
+            .ok()
+            .and_then(|value| u64::try_from(&value).ok())
+            .map(|ticks| Duration::from_nanos(ticks.saturating_mul(100)))
+            .map(|duration| duration.as_secs());
+        let width = store
+            .GetValue(&PKEY_Video_FrameWidth)
+            .ok()
+            .and_then(|value| u32::try_from(&value).ok());
+        let height = store
+            .GetValue(&PKEY_Video_FrameHeight)
+            .ok()
+            .and_then(|value| u32::try_from(&value).ok());
+        let video_bitrate = store
+            .GetValue(&PKEY_Video_EncodingBitrate)
+            .ok()
+            .and_then(|value| u32::try_from(&value).ok());
+        let audio_bitrate = store
+            .GetValue(&PKEY_Audio_EncodingBitrate)
+            .ok()
+            .and_then(|value| u32::try_from(&value).ok());
+        let bitrate_kbps = video_bitrate
+            .or(audio_bitrate)
+            .map(|bps| (u64::from(bps) + 500) / 1000);
+
+        MediaInfo {
+            duration_seconds: duration,
+            video_resolution: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0),
+            bitrate_kbps,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn platform_media_info_shell(_path: &Path) -> MediaInfo {
+    MediaInfo::default()
 }
 
 fn format_modified_time(time: Option<SystemTime>) -> String {

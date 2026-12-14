@@ -1,7 +1,8 @@
 use std::{
+    collections::HashSet,
     mem::size_of,
     os::windows::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows::{
@@ -315,6 +316,12 @@ unsafe fn show_context_menu(
             return Ok(Some(action));
         }
 
+        let is_create_command = is_new_item_command(menu.0, command.0 as u32);
+        let entries_before_creation = if is_create_command {
+            working_dir.map(directory_entries).transpose()?
+        } else {
+            None
+        };
         let command_offset = command.0 as u32 - 1;
         let working_dir_wide = working_dir.map(|directory| {
             directory
@@ -346,9 +353,93 @@ unsafe fn show_context_menu(
         context_menu
             .InvokeCommand(&command_info as *const _ as *const CMINVOKECOMMANDINFO)
             .map_err(|error| format!("Не удалось выполнить команду меню: {error}"))?;
+
+        if let (Some(directory), Some(entries_before_creation)) =
+            (working_dir, entries_before_creation)
+        {
+            if let Some(created_path) = single_created_entry(directory, &entries_before_creation)? {
+                return Ok(Some(crate::context_menu::Action::RenameCreated(
+                    created_path,
+                )));
+            }
+        }
     }
 
     Ok(None)
+}
+
+fn directory_entries(directory: &Path) -> Result<HashSet<PathBuf>, String> {
+    std::fs::read_dir(directory)
+        .map_err(|error| {
+            format!(
+                "Не удалось прочитать папку {}: {error}",
+                directory.display()
+            )
+        })?
+        .map(|entry| {
+            entry.map(|entry| entry.path()).map_err(|error| {
+                format!(
+                    "Не удалось прочитать содержимое папки {}: {error}",
+                    directory.display()
+                )
+            })
+        })
+        .collect()
+}
+
+fn single_created_entry(
+    directory: &Path,
+    entries_before_creation: &HashSet<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let entries_after_creation = directory_entries(directory)?;
+    if entries_before_creation
+        .iter()
+        .any(|path| !entries_after_creation.contains(path))
+    {
+        return Ok(None);
+    }
+
+    let mut created = entries_after_creation
+        .difference(entries_before_creation)
+        .cloned();
+    let Some(path) = created.next() else {
+        return Ok(None);
+    };
+    if created.next().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+unsafe fn is_new_item_command(menu: HMENU, command_id: u32) -> bool {
+    is_new_item_command_in_menu(menu, command_id, false)
+}
+
+unsafe fn is_new_item_command_in_menu(
+    menu: HMENU,
+    command_id: u32,
+    inside_new_submenu: bool,
+) -> bool {
+    for position in 0..GetMenuItemCount(Some(menu)) {
+        let label = normalize_menu_label(&menu_item_label(menu, position));
+        let submenu = GetSubMenu(menu, position);
+        if !submenu.is_invalid() {
+            if is_new_item_command_in_menu(
+                submenu,
+                command_id,
+                inside_new_submenu || is_new_submenu_label(&label),
+            ) {
+                return true;
+            }
+        } else if inside_new_submenu && GetMenuItemID(menu, position) == command_id {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_new_submenu_label(label: &str) -> bool {
+    matches!(label, "создать" | "new")
 }
 
 unsafe fn append_app_submenus(
@@ -645,7 +736,7 @@ fn is_builtin_view_sort_group(label: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_builtin_view_sort_group;
+    use super::{is_builtin_view_sort_group, is_new_submenu_label, single_created_entry};
     use crate::context_menu::{SortCriterion, SortDirection, ViewMode};
 
     #[test]
@@ -654,6 +745,46 @@ mod tests {
         assert!(is_builtin_view_sort_group("Сортировка"));
         assert!(is_builtin_view_sort_group("Группировка"));
         assert!(!is_builtin_view_sort_group("Обновить"));
+    }
+
+    #[test]
+    fn identifies_new_submenu_labels() {
+        assert!(is_new_submenu_label("создать"));
+        assert!(is_new_submenu_label("new"));
+        assert!(!is_new_submenu_label("новая папка"));
+    }
+
+    #[test]
+    fn finds_only_one_entry_created_by_a_menu_command() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after UNIX epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "eframe-context-menu-create-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temporary folder should be created");
+        std::fs::write(directory.join("existing.txt"), b"existing")
+            .expect("existing file should be created");
+        let entries_before_creation =
+            super::directory_entries(&directory).expect("folder should be readable");
+
+        let created_folder = directory.join("New Folder");
+        std::fs::create_dir(&created_folder).expect("new folder should be created");
+        assert_eq!(
+            single_created_entry(&directory, &entries_before_creation)
+                .expect("folder should be readable"),
+            Some(created_folder)
+        );
+
+        std::fs::write(directory.join("new.txt"), b"new").expect("new file should be created");
+        assert_eq!(
+            single_created_entry(&directory, &entries_before_creation)
+                .expect("folder should be readable"),
+            None
+        );
+        std::fs::remove_dir_all(directory).expect("temporary folder should be removed");
     }
 
     #[test]

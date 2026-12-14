@@ -396,6 +396,21 @@ impl MyApp {
                     self.rename_focus_pending = true;
                 }
             }
+            Some(context_menu::Action::RenameCreated(path)) => {
+                if let Some(folder) = self.folder.clone() {
+                    if path.parent() == Some(folder.as_path()) {
+                        self.open_folder(folder);
+                        if self.entries.iter().any(|entry| entry.path == path) {
+                            if let Some(file_name) = path.file_name() {
+                                self.selected = Some(path.clone());
+                                self.rename_name = file_name.to_string_lossy().into_owned();
+                                self.rename_target = Some(path);
+                                self.rename_focus_pending = true;
+                            }
+                        }
+                    }
+                }
+            }
             Some(context_menu::Action::SetView(mode)) => {
                 let mode = match mode {
                     context_menu::ViewMode::List => DisplayMode::List,

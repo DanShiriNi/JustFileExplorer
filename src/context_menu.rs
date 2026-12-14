@@ -33,9 +33,10 @@ pub(crate) enum GroupingCriterion {
     Weight,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Rename,
+    RenameCreated(std::path::PathBuf),
     SetView(ViewMode),
     SetSortCriterion(SortCriterion),
     SetSortDirection(SortDirection),

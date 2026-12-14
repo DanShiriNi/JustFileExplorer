@@ -177,6 +177,9 @@ struct MyApp {
     selected: Option<PathBuf>,
     selected_items: Vec<PathBuf>,
     selection_anchor: Option<PathBuf>,
+    clipboard_paths: Vec<PathBuf>,
+    clipboard_cut: bool,
+    clipboard_hotkey_armed: bool,
     shift_delete_armed: bool,
     rename_target: Option<PathBuf>,
     rename_name: String,
@@ -205,6 +208,9 @@ impl MyApp {
             selected: None,
             selected_items: Vec::new(),
             selection_anchor: None,
+            clipboard_paths: Vec::new(),
+            clipboard_cut: false,
+            clipboard_hotkey_armed: false,
             shift_delete_armed: false,
             rename_target: None,
             rename_name: String::new(),
@@ -473,6 +479,91 @@ impl MyApp {
         self.selected_items.clear();
         self.selection_anchor = None;
         self.shift_delete_armed = false;
+    }
+
+    fn copy_selected_items(&mut self, cut: bool) {
+        if self.editing_path || self.rename_target.is_some() {
+            return;
+        }
+        self.clipboard_paths = self
+            .selected_items
+            .iter()
+            .filter(|path| !is_drive_root(path))
+            .cloned()
+            .collect();
+        self.clipboard_cut = cut && !self.clipboard_paths.is_empty();
+    }
+
+    fn paste_clipboard_items(&mut self) {
+        if self.editing_path || self.rename_target.is_some() {
+            return;
+        }
+        let Some(destination_folder) = self.folder.clone() else {
+            self.error = Some(String::from("Выберите папку для вставки элементов."));
+            return;
+        };
+        if self.clipboard_paths.is_empty() {
+            return;
+        }
+
+        let mut failures = Vec::new();
+        let mut pasted = Vec::new();
+        let sources = self.clipboard_paths.clone();
+        let cut = self.clipboard_cut;
+
+        for source in sources {
+            if !source.exists() {
+                failures.push(format!("Источник не найден: {}", source.display()));
+                continue;
+            }
+            if cut
+                && source.parent().is_some_and(|parent| {
+                    normalized_path_for_compare(parent)
+                        == normalized_path_for_compare(&destination_folder)
+                })
+            {
+                pasted.push(source);
+                continue;
+            }
+            let Some(destination) = available_paste_destination(&source, &destination_folder)
+            else {
+                failures.push(format!("Не удалось определить имя: {}", source.display()));
+                continue;
+            };
+            if paths_are_same_or_child(&source, &destination) {
+                failures.push(format!(
+                    "Нельзя поместить «{}» внутрь самого себя.",
+                    source.display()
+                ));
+                continue;
+            }
+
+            let result = if cut {
+                move_path_for_paste(&source, &destination)
+            } else {
+                copy_path_for_paste(&source, &destination)
+            };
+            match result {
+                Ok(()) => pasted.push(destination),
+                Err(error) => failures.push(error),
+            }
+        }
+
+        if cut {
+            self.clipboard_paths.clear();
+            self.clipboard_cut = false;
+        }
+        self.open_folder(destination_folder);
+        if !pasted.is_empty() {
+            self.selected_items = pasted;
+            self.selected = self.selected_items.last().cloned();
+            self.selection_anchor = self.selected_items.first().cloned();
+        }
+        if !failures.is_empty() {
+            self.error = Some(format!("Не удалось вставить:\n{}", failures.join("\n")));
+        } else {
+            self.error = None;
+        }
     }
 
     fn handle_item_click(&mut self, path: PathBuf, ui: &egui::Ui) {
@@ -2103,12 +2194,158 @@ fn open_file_with_default_app(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Не удалось открыть файл {}: {error}", path.display()))
 }
 
+fn normalized_path_for_compare(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn paths_are_same_or_child(source: &Path, destination: &Path) -> bool {
+    let source = normalized_path_for_compare(source);
+    let destination = normalized_path_for_compare(destination);
+    destination == source || destination.starts_with(&source)
+}
+
+fn available_paste_destination(source: &Path, destination_folder: &Path) -> Option<PathBuf> {
+    let file_name = source.file_name()?;
+    let mut candidate = destination_folder.join(file_name);
+    if !candidate.exists() {
+        return Some(candidate);
+    }
+
+    let stem = source
+        .file_stem()
+        .unwrap_or(file_name)
+        .to_string_lossy()
+        .into_owned();
+    let extension = source
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()));
+    let mut index = 2usize;
+    loop {
+        let suffix = extension.as_deref().unwrap_or("");
+        let name = format!("{stem} ({index}){suffix}");
+        candidate = destination_folder.join(name);
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+        index = index.checked_add(1)?;
+    }
+}
+
+fn copy_path_for_paste(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(source)
+        .map_err(|error| format!("Не удалось прочитать «{}»: {error}", source.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "Символические ссылки не поддерживаются: {}",
+            source.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return std::fs::copy(source, destination)
+            .map(|_| ())
+            .map_err(|error| format!("Не удалось скопировать «{}»: {error}", source.display()));
+    }
+
+    fn copy_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
+        std::fs::create_dir(destination)?;
+        let result = (|| {
+            for entry in std::fs::read_dir(source)? {
+                let entry = entry?;
+                let file_type = std::fs::symlink_metadata(entry.path())?.file_type();
+                if file_type.is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "символические ссылки не поддерживаются",
+                    ));
+                }
+                let child_destination = destination.join(entry.file_name());
+                if file_type.is_dir() {
+                    copy_directory(&entry.path(), &child_destination)?;
+                } else {
+                    std::fs::copy(entry.path(), child_destination)?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(destination);
+        }
+        result
+    }
+
+    copy_directory(source, destination)
+        .map_err(|error| format!("Не удалось скопировать «{}»: {error}", source.display()))
+}
+
+fn move_path_for_paste(source: &Path, destination: &Path) -> Result<(), String> {
+    if let Err(rename_error) = std::fs::rename(source, destination) {
+        copy_path_for_paste(source, destination).map_err(|copy_error| {
+            format!(
+                "Не удалось переместить «{}»: {rename_error}; {copy_error}",
+                source.display()
+            )
+        })?;
+        if source.is_dir() {
+            std::fs::remove_dir_all(source)
+        } else {
+            std::fs::remove_file(source)
+        }
+        .map_err(|error| {
+            format!(
+                "Элемент скопирован, но исходник «{}» не удалось удалить: {error}",
+                source.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 impl eframe::App for MyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.request_repaint_after(Duration::from_millis(500));
         self.handle_file_navigation_keys(ui);
+        let (egui_copy, egui_cut, egui_paste) = ui.input(|input| {
+            let shortcut = input.modifiers.ctrl || input.modifiers.command;
+            (
+                shortcut && input.key_pressed(egui::Key::C),
+                shortcut && input.key_pressed(egui::Key::X),
+                shortcut && input.key_pressed(egui::Key::V),
+            )
+        });
+        let ctrl_down =
+            is_windows_key_down(0x11) || is_windows_key_down(0xA2) || is_windows_key_down(0xA3);
+        let windows_shortcut_down = is_app_window_active()
+            && ctrl_down
+            && (is_windows_key_down(0x43)
+                || is_windows_key_down(0x58)
+                || is_windows_key_down(0x56));
+        let (raw_copy, raw_cut, raw_paste) =
+            if windows_shortcut_down && !self.clipboard_hotkey_armed {
+                (
+                    is_windows_key_down(0x43),
+                    is_windows_key_down(0x58),
+                    is_windows_key_down(0x56),
+                )
+            } else {
+                (false, false, false)
+            };
+        if windows_shortcut_down {
+            self.clipboard_hotkey_armed = true;
+        } else {
+            self.clipboard_hotkey_armed = false;
+        }
+        let copy_pressed = egui_copy || raw_copy;
+        let cut_pressed = egui_cut || raw_cut;
+        let paste_pressed = egui_paste || raw_paste;
+        if copy_pressed {
+            self.copy_selected_items(false);
+        } else if cut_pressed {
+            self.copy_selected_items(true);
+        } else if paste_pressed {
+            self.paste_clipboard_items();
+        }
         let ctrl_a = ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::A));
         let select_all = ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::A));
         if ctrl_a || select_all {

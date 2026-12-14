@@ -739,6 +739,105 @@ impl MyApp {
         }
     }
 
+    fn handle_file_navigation_keys(&mut self, ui: &egui::Ui) {
+        if self.editing_path || self.rename_target.is_some() {
+            return;
+        }
+
+        let (up, down, left, right, enter, backspace, shift) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Backspace),
+                input.modifiers.shift,
+            )
+        });
+
+        if backspace {
+            match self.folder.as_ref().and_then(|path| path.parent()) {
+                Some(parent) => self.open_folder(parent.to_path_buf()),
+                None if self.folder.is_some() => self.show_this_computer(),
+                None => {}
+            }
+            return;
+        }
+
+        if enter {
+            if let Some(entry) = self
+                .selected
+                .as_ref()
+                .and_then(|selected| self.entries.iter().find(|entry| &entry.path == selected))
+                .filter(|entry| entry.is_dir)
+            {
+                self.open_folder(entry.path.clone());
+            }
+            return;
+        }
+
+        let tile_size = self.mode.tile_size();
+        let columns = tile_size
+            .map(|(tile_width, _, _)| ((ui.available_width() / tile_width).floor() as usize).max(1))
+            .unwrap_or(1);
+        let Some(selected_index) = self.selected.as_ref().and_then(|selected| {
+            self.entries
+                .iter()
+                .position(|entry| &entry.path == selected)
+        }) else {
+            let first_selection = if up || (tile_size.is_some() && left) {
+                self.entries.len().checked_sub(1)
+            } else if down || (tile_size.is_some() && right) {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(index) = first_selection {
+                if let Some(entry) = self.entries.get(index) {
+                    self.select_single(entry.path.clone());
+                }
+            }
+            return;
+        };
+
+        let next_index = if tile_size.is_some() {
+            if up {
+                selected_index.checked_sub(columns)
+            } else if down {
+                selected_index
+                    .checked_add(columns)
+                    .filter(|index| *index < self.entries.len())
+            } else if left {
+                selected_index
+                    .checked_sub(1)
+                    .filter(|_| selected_index % columns != 0)
+            } else if right {
+                let next_index = selected_index + 1;
+                (next_index < self.entries.len()
+                    && next_index / columns == selected_index / columns)
+                    .then_some(next_index)
+            } else {
+                None
+            }
+        } else if up {
+            selected_index.checked_sub(1)
+        } else if down {
+            (selected_index + 1 < self.entries.len()).then_some(selected_index + 1)
+        } else {
+            None
+        };
+
+        if let Some(entry) = next_index.and_then(|index| self.entries.get(index)) {
+            let path = entry.path.clone();
+            if shift {
+                self.select_range(path);
+            } else {
+                self.select_single(path);
+            }
+        }
+    }
+
     fn show_path_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("path_bar")
             .exact_size(42.0)
@@ -2009,6 +2108,7 @@ impl eframe::App for MyApp {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.request_repaint_after(Duration::from_millis(500));
+        self.handle_file_navigation_keys(ui);
         let ctrl_a = ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::A));
         let select_all = ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::A));
         if ctrl_a || select_all {

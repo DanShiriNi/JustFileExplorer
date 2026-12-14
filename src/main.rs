@@ -3,8 +3,11 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
     sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -17,7 +20,6 @@ const TITLE_BAR_HEIGHT: f32 = 32.0;
 const WINDOW_BUTTON_WIDTH: f32 = 32.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
 const RESIZE_CORNER_SIZE: f32 = 2.0;
-const CONVERT_SIZE_UNITS: bool = true;
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" {
@@ -176,6 +178,10 @@ struct MyApp {
     shell_sender: Sender<ShellTask>,
     sidebar_width: f32,
     sidebar_resize_pointer_offset: Option<f32>,
+    convert_size_units: bool,
+    settings_open: bool,
+    settings_open_shared: Arc<AtomicBool>,
+    convert_size_units_shared: Arc<AtomicBool>,
     quick_access_folders: Vec<context_menu::QuickAccessFolder>,
     quick_access_loaded: bool,
     wsl_distributions: Vec<String>,
@@ -281,6 +287,10 @@ impl MyApp {
             shell_sender,
             sidebar_width: 250.0,
             sidebar_resize_pointer_offset: None,
+            convert_size_units: true,
+            settings_open: false,
+            settings_open_shared: Arc::new(AtomicBool::new(false)),
+            convert_size_units_shared: Arc::new(AtomicBool::new(true)),
             quick_access_folders: Vec::new(),
             quick_access_loaded: false,
             wsl_distributions: Vec::new(),
@@ -2028,7 +2038,7 @@ impl MyApp {
                                     );
                                     confirm_rename |= confirm;
                                     cancel_rename |= cancel;
-                                    show_drive_usage(ui, &entry);
+                                    show_drive_usage(ui, &entry, self.convert_size_units);
                                 });
                             });
                         },
@@ -2127,7 +2137,7 @@ impl MyApp {
                                     );
                                     confirm_rename |= confirm;
                                     cancel_rename |= cancel;
-                                    show_drive_usage(ui, &entry);
+                                    show_drive_usage(ui, &entry, self.convert_size_units);
                                 });
                             });
                             if response.secondary_clicked() {
@@ -2291,7 +2301,7 @@ impl MyApp {
                                     egui::Align2::RIGHT_CENTER,
                                     entry
                                         .size
-                                        .map(format_size)
+                                        .map(|size| format_size(size, self.convert_size_units))
                                         .unwrap_or_else(|| String::from("-")),
                                     egui::FontId::proportional(13.0),
                                     egui::Color32::GRAY,
@@ -2485,9 +2495,13 @@ impl MyApp {
                     egui::Align2::CENTER_CENTER,
                     match (entry.size, entry.total_size) {
                         (Some(used), Some(total)) => {
-                            format!("{} / {}", format_size(used), format_size(total))
+                            format!(
+                                "{} / {}",
+                                format_size(used, self.convert_size_units),
+                                format_size(total, self.convert_size_units)
+                            )
                         }
-                        (size, _) => format_size(size.unwrap_or(0)),
+                        (size, _) => format_size(size.unwrap_or(0), self.convert_size_units),
                     },
                     egui::FontId::proportional(12.0),
                     if selected {
@@ -2534,9 +2548,13 @@ impl MyApp {
                 entry.path.display(),
                 match (entry.size, entry.total_size) {
                     (Some(used), Some(total)) => {
-                        format!("{} занято из {}", format_size(used), format_size(total))
+                        format!(
+                            "{} занято из {}",
+                            format_size(used, self.convert_size_units),
+                            format_size(total, self.convert_size_units)
+                        )
                     }
-                    (size, _) => format_size(size.unwrap_or(0)),
+                    (size, _) => format_size(size.unwrap_or(0), self.convert_size_units),
                 }
             ));
             if response.secondary_clicked() {
@@ -3023,7 +3041,10 @@ impl eframe::App for MyApp {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.request_repaint_after(Duration::from_millis(500));
+        self.settings_open = self.settings_open_shared.load(Ordering::Relaxed);
+        self.convert_size_units = self.convert_size_units_shared.load(Ordering::Relaxed);
         self.poll_background_results(&ctx);
+        self.show_settings_window(&ctx);
         self.handle_file_navigation_keys(ui);
         let (egui_copy, egui_cut, egui_paste) = ui.input(|input| {
             let shortcut = input.modifiers.ctrl || input.modifiers.command;
@@ -3380,7 +3401,7 @@ impl MyApp {
                 let button_height = ui.available_height();
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                    let drag_width = (ui.available_width() - WINDOW_BUTTON_WIDTH * 3.0).max(0.0);
+                    let drag_width = (ui.available_width() - WINDOW_BUTTON_WIDTH * 4.0).max(0.0);
                     let (_drag_rect, drag_response) = ui.allocate_exact_size(
                         Vec2::new(drag_width, button_height),
                         Sense::click_and_drag(),
@@ -3393,6 +3414,10 @@ impl MyApp {
                         Self::toggle_maximize(&ctx);
                     }
 
+                    let settings_open_shared = Arc::clone(&self.settings_open_shared);
+                    self.window_button(ui, WindowButton::Settings, button_height, move || {
+                        settings_open_shared.store(true, Ordering::Relaxed);
+                    });
                     self.window_button(ui, WindowButton::Minimize, button_height, || {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     });
@@ -3437,10 +3462,53 @@ impl MyApp {
         let is_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
     }
+
+    fn show_settings_window(&self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+
+        let settings_open = Arc::clone(&self.settings_open_shared);
+        let convert_size_units = Arc::clone(&self.convert_size_units_shared);
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("Настройки")
+            .with_inner_size([360.0, 180.0])
+            .with_min_inner_size([360.0, 180.0])
+            .with_resizable(false);
+
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("folder-page-settings"),
+            viewport,
+            move |ui, _| {
+                if ui.input(|input| input.viewport().close_requested()) {
+                    settings_open.store(false, Ordering::Relaxed);
+                }
+
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(30, 30, 30))
+                            .inner_margin(20.0),
+                    )
+                    .show(ui, |ui| {
+                        ui.heading("Настройки");
+                        ui.add_space(12.0);
+                        let mut enabled = convert_size_units.load(Ordering::Relaxed);
+                        if ui
+                            .checkbox(&mut enabled, "Преобразовывать Б в КБ/МБ/ГБ")
+                            .changed()
+                        {
+                            convert_size_units.store(enabled, Ordering::Relaxed);
+                        }
+                    });
+            },
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WindowButton {
+    Settings,
     Minimize,
     Maximize,
     Close,
@@ -4302,8 +4370,8 @@ fn format_modified_time(time: Option<SystemTime>) -> String {
     format!("{day:02}.{month:02}.{year:04} {hour:02}:{minute:02}")
 }
 
-fn format_size(size: u64) -> String {
-    if !CONVERT_SIZE_UNITS {
+fn format_size(size: u64, convert_units: bool) -> String {
+    if !convert_units {
         return format!("{size} Б");
     }
     const UNITS: [&str; 6] = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"];
@@ -4316,7 +4384,10 @@ fn format_size(size: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-fn format_disk_size(size: u64) -> String {
+fn format_disk_size(size: u64, convert_units: bool) -> String {
+    if !convert_units {
+        return format!("{size} Б");
+    }
     const UNITS: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
     let mut value = size as f64;
     let mut unit = 0;
@@ -4331,7 +4402,7 @@ fn format_disk_size(size: u64) -> String {
     }
 }
 
-fn show_drive_usage(ui: &mut egui::Ui, entry: &FileEntry) {
+fn show_drive_usage(ui: &mut egui::Ui, entry: &FileEntry, convert_units: bool) {
     match (entry.size, entry.total_size) {
         (Some(used), Some(total)) if total > 0 => {
             let fraction = used as f32 / total as f32;
@@ -4339,8 +4410,8 @@ fn show_drive_usage(ui: &mut egui::Ui, entry: &FileEntry) {
             ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).animate(false));
             ui.label(format!(
                 "{} свободно из {}",
-                format_disk_size(free),
-                format_disk_size(total)
+                format_disk_size(free, convert_units),
+                format_disk_size(total, convert_units)
             ));
         }
         _ => {
@@ -5074,7 +5145,23 @@ fn place_row(
 }
 
 fn paint_window_icon(ui: &egui::Ui, rect: Rect, button: WindowButton) {
+    if button == WindowButton::Settings {
+        let center = rect.center();
+        let painter = ui.painter();
+        let color = Color32::from_rgb(220, 220, 220);
+        painter.circle_stroke(center, 4.0, egui::Stroke::new(1.5, color));
+        painter.circle_filled(center, 1.2, color);
+        for angle in 0..8 {
+            let radians = (angle as f32 * std::f32::consts::PI) / 4.0;
+            let start = center + Vec2::new(radians.cos(), radians.sin()) * 5.0;
+            let end = center + Vec2::new(radians.cos(), radians.sin()) * 7.0;
+            painter.line_segment([start, end], egui::Stroke::new(1.5, color));
+        }
+        return;
+    }
+
     let (uri, svg) = match button {
+        WindowButton::Settings => unreachable!("settings icon is painted before SVG match"),
         WindowButton::Minimize => (
             "bytes://window-controls/minimize.svg",
             include_bytes!("../assets/window-controls/minimize.svg").as_slice(),

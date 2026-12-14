@@ -508,9 +508,6 @@ impl MyApp {
                 Sense::hover()
             },
         );
-        if has_children {
-            paint_sidebar_chevron(ui, rect, expanded, false, indent);
-        }
         let item_rect = Rect::from_min_max(
             egui::pos2(arrow_rect.right(), rect.top()),
             rect.right_bottom(),
@@ -520,12 +517,24 @@ impl MyApp {
             ui.make_persistent_id(("sidebar-item", key.as_str(), label)),
             Sense::click(),
         );
+        let selected = self.folder.as_deref() == Some(path);
         if response.hovered() || arrow_response.hovered() {
             ui.painter().rect_filled(
                 rect,
                 3.0,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 15),
             );
+        }
+        if selected {
+            let selection_rect = Rect::from_min_max(
+                egui::pos2(rect.left() - 6.0, rect.top() + 1.0),
+                egui::pos2(rect.right() + 6.0, rect.bottom() - 1.0),
+            );
+            ui.painter()
+                .rect_filled(selection_rect, 6.0, Color32::from_rgb(0, 91, 123));
+        }
+        if has_children {
+            paint_sidebar_chevron(ui, rect, expanded, false, indent);
         }
         paint_sidebar_icon(
             ui,
@@ -540,32 +549,11 @@ impl MyApp {
         } else {
             rect.right() - 4.0
         };
-        let selected = self.folder.as_deref() == Some(path);
         let text_color = if selected {
             Color32::WHITE
         } else {
             ui.visuals().widgets.inactive.fg_stroke.color
         };
-        let text_width = ui
-            .painter()
-            .layout_no_wrap(
-                label.to_owned(),
-                egui::FontId::proportional(14.0),
-                text_color,
-            )
-            .size()
-            .x;
-        if selected {
-            let selection_rect = Rect::from_min_max(
-                egui::pos2(label_x - 8.0, rect.top() + 1.0),
-                egui::pos2(
-                    (label_x + text_width + 8.0).min(label_right),
-                    rect.bottom() - 1.0,
-                ),
-            );
-            ui.painter()
-                .rect_filled(selection_rect, 6.0, Color32::from_rgb(0, 91, 123));
-        }
         ui.painter().text(
             egui::pos2(label_x, rect.center().y),
             egui::Align2::LEFT_CENTER,

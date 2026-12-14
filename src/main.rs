@@ -1796,9 +1796,35 @@ impl eframe::App for MyApp {
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(30, 30, 30))
-                    .stroke(egui::Stroke::NONE), // .inner_margin(24.0),
+                    .stroke(egui::Stroke::NONE),
             )
-            .show(ui, |ui| self.show_folder_page(ui));
+            .show(ui, |ui| {
+                let available_rect = ui.available_rect_before_wrap();
+                let left_margin = if self.folder.is_some() { 16.0 } else { 0.0 };
+                let margin_response = (left_margin > 0.0).then(|| {
+                    ui.interact(
+                        Rect::from_min_max(
+                            available_rect.min,
+                            available_rect.min + Vec2::new(left_margin, available_rect.height()),
+                        ),
+                        ui.make_persistent_id("folder_page_left_margin"),
+                        Sense::click(),
+                    )
+                });
+                let content_rect = Rect::from_min_max(
+                    available_rect.min + Vec2::new(left_margin, 0.0),
+                    available_rect.max,
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    self.show_folder_page(ui)
+                });
+                if margin_response.is_some_and(|response| response.secondary_clicked()) {
+                    let background = self.folder.clone().unwrap_or_else(|| {
+                        PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+                    });
+                    self.show_folder_background_context_menu(background);
+                }
+            });
 
         self.show_resize_handles(ui);
     }

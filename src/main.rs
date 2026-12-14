@@ -530,7 +530,30 @@ impl MyApp {
         let criterion = self.sort_criterion;
         let direction = self.sort_direction;
         let grouping = self.grouping;
+        let this_computer = self.folder.is_none()
+            && !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|entry| drive_sort_key(entry).is_some());
         self.entries.sort_by(|left, right| {
+            if this_computer {
+                let left_drive = drive_sort_key(left);
+                let right_drive = drive_sort_key(right);
+                let drive_order = match (left_drive, right_drive) {
+                    (Some(left_drive), Some(right_drive)) => left_drive.cmp(&right_drive),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+                };
+                if drive_order != std::cmp::Ordering::Equal {
+                    return match direction {
+                        SortDirection::Ascending => drive_order,
+                        SortDirection::Descending => drive_order.reverse(),
+                    };
+                }
+                return left.name.to_lowercase().cmp(&right.name.to_lowercase());
+            }
             let group_order = group_key(left, grouping).cmp(&group_key(right, grouping));
             if group_order != std::cmp::Ordering::Equal {
                 return group_order;
@@ -2385,6 +2408,16 @@ fn file_type_key(entry: &FileEntry) -> String {
         .unwrap_or_else(|| String::from("без расширения"))
 }
 
+fn drive_sort_key(entry: &FileEntry) -> Option<char> {
+    let path = entry.path.as_os_str().to_string_lossy();
+    let mut chars = path.chars();
+    let drive = chars.next()?.to_ascii_uppercase();
+    if !drive.is_ascii_alphabetic() || chars.next() != Some(':') {
+        return None;
+    }
+    Some(drive)
+}
+
 fn group_key(entry: &FileEntry, grouping: GroupingCriterion) -> String {
     match grouping {
         GroupingCriterion::None => String::new(),
@@ -3014,6 +3047,28 @@ mod tests {
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
             ["folder", "a.rs", "z.rs", "b.txt"]
+        );
+    }
+
+    #[test]
+    fn sorts_this_computer_drives_by_drive_letter_not_volume_name() {
+        let mut app = MyApp::new();
+        app.entries = vec![
+            test_entry("D:\\", true),
+            test_entry("C:\\", true),
+            test_entry("F:\\", true),
+        ];
+        app.entries[0].name = "Games".to_owned();
+        app.entries[1].name = "System".to_owned();
+        app.entries[2].name = "Archive".to_owned();
+        app.sort_entries();
+
+        assert_eq!(
+            app.entries
+                .iter()
+                .map(|entry| entry.path.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["C:\\", "D:\\", "F:\\"]
         );
     }
 

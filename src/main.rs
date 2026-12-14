@@ -20,6 +20,7 @@ const TITLE_BAR_HEIGHT: f32 = 32.0;
 const WINDOW_BUTTON_WIDTH: f32 = 32.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
 const RESIZE_CORNER_SIZE: f32 = 2.0;
+const FILE_INFO_PANEL_WIDTH: f32 = 280.0;
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" {
@@ -178,6 +179,8 @@ struct MyApp {
     shell_sender: Sender<ShellTask>,
     sidebar_width: f32,
     sidebar_resize_pointer_offset: Option<f32>,
+    file_info_visible: bool,
+    file_info_visible_shared: Arc<AtomicBool>,
     convert_size_units: bool,
     settings_open: bool,
     settings_open_shared: Arc<AtomicBool>,
@@ -287,6 +290,8 @@ impl MyApp {
             shell_sender,
             sidebar_width: 250.0,
             sidebar_resize_pointer_offset: None,
+            file_info_visible: false,
+            file_info_visible_shared: Arc::new(AtomicBool::new(false)),
             convert_size_units: true,
             settings_open: false,
             settings_open_shared: Arc::new(AtomicBool::new(false)),
@@ -1083,6 +1088,104 @@ impl MyApp {
         self.selected_items.clear();
         self.selection_anchor = None;
         self.shift_delete_armed = false;
+    }
+
+    fn show_file_info_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(38, 38, 38))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("Сведения");
+                        ui.add_space(8.0);
+
+                        let selected = self.selected_items.last().cloned();
+                        let Some(path) = selected else {
+                            ui.label(
+                                egui::RichText::new("Выберите элемент")
+                                    .color(Color32::from_gray(155)),
+                            );
+                            return;
+                        };
+                        let entry = self
+                            .entries
+                            .iter()
+                            .find(|entry| entry.path == path)
+                            .cloned();
+                        let Some(entry) = entry else {
+                            ui.label(
+                                egui::RichText::new("Сведения недоступны")
+                                    .color(Color32::from_gray(155)),
+                            );
+                            return;
+                        };
+
+                        ui.vertical_centered(|ui| {
+                            draw_item_icon(
+                                ui,
+                                &ui.ctx().clone(),
+                                &mut self.icon_cache,
+                                &entry.path,
+                                entry.is_dir,
+                                entry.is_hidden,
+                                96.0,
+                                true,
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.heading(&entry.name);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(entry.path.display().to_string())
+                                    .color(Color32::from_gray(160)),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        file_info_detail_row(ui, "Тип", &format_file_type(&entry));
+                        if entry.is_dir {
+                            let child_count = std::fs::read_dir(&entry.path)
+                                .map(|items| items.count())
+                                .unwrap_or(0);
+                            file_info_detail_row(ui, "Элементов в папке", &child_count.to_string());
+                            if let Some(size) = entry.size {
+                                file_info_detail_row(
+                                    ui,
+                                    "Размер",
+                                    &format_size(size, self.convert_size_units),
+                                );
+                            }
+                        } else if let Some(size) = entry.size {
+                            file_info_detail_row(
+                                ui,
+                                "Размер",
+                                &format_size(size, self.convert_size_units),
+                            );
+                        }
+                        file_info_detail_row(
+                            ui,
+                            "Дата создания",
+                            &format_modified_time(entry.created),
+                        );
+                        file_info_detail_row(
+                            ui,
+                            "Дата изменения",
+                            &format_modified_time(entry.modified),
+                        );
+
+                        if entry.is_dir {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                        }
+                    });
+            });
     }
 
     fn copy_selected_items(&mut self, cut: bool) {
@@ -3042,6 +3145,7 @@ impl eframe::App for MyApp {
         ctx.set_visuals(egui::Visuals::dark());
         ctx.request_repaint_after(Duration::from_millis(500));
         self.settings_open = self.settings_open_shared.load(Ordering::Relaxed);
+        self.file_info_visible = self.file_info_visible_shared.load(Ordering::Relaxed);
         self.convert_size_units = self.convert_size_units_shared.load(Ordering::Relaxed);
         self.poll_background_results(&ctx);
         self.show_settings_window(&ctx);
@@ -3273,9 +3377,42 @@ impl eframe::App for MyApp {
                     folder_rect.min + Vec2::new(left_margin, 0.0),
                     folder_rect.max,
                 );
+                let (folder_content_rect, file_info_rect) = if self.file_info_visible {
+                    let panel_width = FILE_INFO_PANEL_WIDTH.min(
+                        (folder_content_rect.width() * 0.45)
+                            .max(220.0)
+                            .min(folder_content_rect.width()),
+                    );
+                    let split_x = folder_content_rect.max.x - panel_width;
+                    (
+                        Rect::from_min_max(
+                            folder_content_rect.min,
+                            egui::pos2(split_x - 1.0, folder_content_rect.max.y),
+                        ),
+                        Rect::from_min_max(
+                            egui::pos2(split_x, folder_content_rect.min.y),
+                            folder_content_rect.max,
+                        ),
+                    )
+                } else {
+                    (
+                        folder_content_rect,
+                        Rect::from_min_size(folder_content_rect.min, Vec2::ZERO),
+                    )
+                };
                 ui.scope_builder(egui::UiBuilder::new().max_rect(folder_content_rect), |ui| {
                     self.show_folder_page(ui)
                 });
+                if self.file_info_visible {
+                    ui.painter().vline(
+                        file_info_rect.left(),
+                        file_info_rect.top()..=file_info_rect.bottom(),
+                        egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(file_info_rect), |ui| {
+                        self.show_file_info_panel(ui);
+                    });
+                }
                 if margin_response.is_some_and(|response| response.secondary_clicked()) {
                     let background = self.folder.clone().unwrap_or_else(|| {
                         PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
@@ -3469,11 +3606,12 @@ impl MyApp {
         }
 
         let settings_open = Arc::clone(&self.settings_open_shared);
+        let file_info_visible = Arc::clone(&self.file_info_visible_shared);
         let convert_size_units = Arc::clone(&self.convert_size_units_shared);
         let viewport = egui::ViewportBuilder::default()
             .with_title("Настройки")
-            .with_inner_size([360.0, 180.0])
-            .with_min_inner_size([360.0, 180.0])
+            .with_inner_size([360.0, 220.0])
+            .with_min_inner_size([360.0, 220.0])
             .with_resizable(false);
 
         ctx.show_viewport_deferred(
@@ -3499,6 +3637,13 @@ impl MyApp {
                             .changed()
                         {
                             convert_size_units.store(enabled, Ordering::Relaxed);
+                        }
+                        let mut show_file_info = file_info_visible.load(Ordering::Relaxed);
+                        if ui
+                            .checkbox(&mut show_file_info, "Показывать сведения о файле")
+                            .changed()
+                        {
+                            file_info_visible.store(show_file_info, Ordering::Relaxed);
                         }
                     });
             },
@@ -4382,6 +4527,14 @@ fn format_size(size: u64, convert_units: bool) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+fn file_info_detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).color(Color32::from_gray(160)));
+        ui.add(egui::Label::new(value).wrap().selectable(true));
+    });
+    ui.add_space(6.0);
 }
 
 fn format_disk_size(size: u64, convert_units: bool) -> String {

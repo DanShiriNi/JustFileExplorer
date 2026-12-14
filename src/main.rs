@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 mod context_menu;
 
 const TITLE_BAR_HEIGHT: f32 = 32.0;
-const WINDOW_BUTTON_WIDTH: f32 = 32.0;
+const WINDOW_BUTTON_WIDTH: f32 = 48.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
 const RESIZE_CORNER_SIZE: f32 = 2.0;
 const FILE_INFO_PANEL_WIDTH: f32 = 280.0;

@@ -115,10 +115,10 @@ impl DisplayMode {
     fn tile_size(self) -> Option<(f32, f32, f32)> {
         match self {
             Self::List | Self::Weight => None,
-            Self::SmallIcons => Some((156.0, 142.0, 48.0)),
-            Self::MediumIcons => Some((210.0, 180.0, 80.0)),
-            Self::LargeIcons => Some((270.0, 230.0, 128.0)),
-            Self::HugeIcons => Some((320.0, 300.0, 240.0)),
+            Self::SmallIcons => Some((132.0, 124.0, 48.0)),
+            Self::MediumIcons => Some((180.0, 160.0, 80.0)),
+            Self::LargeIcons => Some((230.0, 200.0, 128.0)),
+            Self::HugeIcons => Some((280.0, 260.0, 240.0)),
         }
     }
 }
@@ -1455,6 +1455,7 @@ impl MyApp {
             .auto_shrink([false, false])
             .show_rows(ui, tile_height, rows, |ui, visible_rows| {
                 for row in visible_rows {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.horizontal(|ui| {
                         for column in 0..columns {
                             let index = row * columns + column;
@@ -1463,17 +1464,18 @@ impl MyApp {
                             }
                             let entry = self.entries[index].clone();
                             let (rect, _) = ui.allocate_exact_size(
-                                Vec2::new(tile_width - 8.0, tile_height - 8.0),
+                                Vec2::new(tile_width - 2.0, tile_height - 8.0),
                                 Sense::hover(),
                             );
+                            let hit_rect = compact_grid_item_rect(rect, icon_size);
                             let response = ui.interact(
-                                rect,
+                                hit_rect,
                                 ui.make_persistent_id(("drive_tile", &entry.path)),
                                 Sense::click(),
                             );
                             paint_item_background(
                                 ui,
-                                rect,
+                                hit_rect,
                                 &response,
                                 self.is_selected(&entry.path),
                             );
@@ -1484,10 +1486,10 @@ impl MyApp {
                             let content_rect = if grouped_start {
                                 Rect::from_min_max(
                                     rect.min + Vec2::new(8.0, 22.0),
-                                    rect.max - Vec2::splat(8.0),
+                                    rect.max - Vec2::new(2.0, 8.0),
                                 )
                             } else {
-                                rect.shrink(8.0)
+                                rect.shrink2(Vec2::new(2.0, 8.0))
                             };
                             ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                                 ui.vertical_centered(|ui| {
@@ -1619,6 +1621,7 @@ impl MyApp {
             .auto_shrink([false, false])
             .show_rows(ui, tile_height, rows, |ui, visible_rows| {
                 for row in visible_rows {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.horizontal(|ui| {
                         for column in 0..columns {
                             let index = row * columns + column;
@@ -1626,13 +1629,19 @@ impl MyApp {
                                 break;
                             }
                             let entry = self.entries[index].clone();
-                            let (rect, response) = ui.allocate_exact_size(
-                                Vec2::new(tile_width - 8.0, tile_height - 8.0),
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(tile_width - 2.0, tile_height - 8.0),
+                                Sense::hover(),
+                            );
+                            let hit_rect = compact_grid_item_rect(rect, icon_size);
+                            let response = ui.interact(
+                                hit_rect,
+                                ui.make_persistent_id(("folder_tile", &entry.path)),
                                 Sense::click(),
                             );
                             paint_item_background(
                                 ui,
-                                rect,
+                                hit_rect,
                                 &response,
                                 self.is_selected(&entry.path),
                             );
@@ -1643,10 +1652,10 @@ impl MyApp {
                             let content_rect = if grouped_start {
                                 Rect::from_min_max(
                                     rect.min + Vec2::new(8.0, 22.0),
-                                    rect.max - Vec2::splat(8.0),
+                                    rect.max - Vec2::new(2.0, 8.0),
                                 )
                             } else {
-                                rect.shrink(8.0)
+                                rect.shrink2(Vec2::new(2.0, 8.0))
                             };
                             ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                                 ui.vertical_centered(|ui| {
@@ -2663,6 +2672,10 @@ fn paint_item_background(ui: &egui::Ui, rect: Rect, response: &egui::Response, s
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, 4.0, fill);
+}
+
+fn compact_grid_item_rect(rect: Rect, _icon_size: f32) -> Rect {
+    rect.shrink(1.0)
 }
 
 fn draw_item_icon(

@@ -150,6 +150,13 @@ struct MyApp {
     path_text: String,
     folder_icon_path: Option<PathBuf>,
     folder_icon: Option<egui::TextureHandle>,
+    sidebar_expanded: HashMap<String, bool>,
+    sidebar_width: f32,
+    sidebar_resize_start_width: Option<f32>,
+    quick_access_folders: Vec<context_menu::QuickAccessFolder>,
+    quick_access_loaded: bool,
+    wsl_distributions: Vec<String>,
+    wsl_distributions_loaded: bool,
     error: Option<String>,
     scan_warnings: Vec<PathBuf>,
 }
@@ -182,6 +189,13 @@ impl MyApp {
             path_text: String::new(),
             folder_icon_path: None,
             folder_icon: None,
+            sidebar_expanded: HashMap::new(),
+            sidebar_width: 250.0,
+            sidebar_resize_start_width: None,
+            quick_access_folders: Vec::new(),
+            quick_access_loaded: false,
+            wsl_distributions: Vec::new(),
+            wsl_distributions_loaded: false,
             error: None,
             scan_warnings: Vec::new(),
         }
@@ -249,6 +263,383 @@ impl MyApp {
         self.icon_cache.clear();
         self.error = None;
         self.scan_warnings = warnings;
+    }
+
+    fn show_sidebar(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        if !self.quick_access_loaded {
+            self.quick_access_loaded = true;
+            #[cfg(windows)]
+            match context_menu::list_quick_access_folders() {
+                Ok(mut folders) => {
+                    prioritize_quick_access_folders(&mut folders);
+                    self.quick_access_folders = folders;
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
+
+        let mut navigation_target = None;
+        egui::Frame::new()
+            .fill(Color32::from_rgb(20, 20, 20))
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.set_min_width(0.0);
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(error) = &self.error {
+                            ui.colored_label(Color32::LIGHT_RED, error);
+                        }
+
+                        let quick_access =
+                            PathBuf::from("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
+                        if self.sidebar_section(
+                            ui,
+                            &quick_access,
+                            "Быстрый доступ",
+                            "quick-access",
+                            true,
+                        ) {
+                            for folder in self.quick_access_folders.clone() {
+                                let path = PathBuf::from(&folder.path);
+                                if path.is_dir() {
+                                    let hidden =
+                                        std::fs::metadata(&path).ok().as_ref().is_some_and(
+                                            |metadata| is_hidden_file(&path, Some(metadata)),
+                                        );
+                                    if let Some(clicked) = self.show_sidebar_tree_item_pinned(
+                                        ui,
+                                        &path,
+                                        &folder.name,
+                                        0,
+                                        true,
+                                        hidden,
+                                    ) {
+                                        navigation_target = Some(clicked);
+                                    }
+                                }
+                            }
+                            let recycle_bin =
+                                PathBuf::from("shell:::{645FF040-5081-101B-9F08-00AA002F954E}");
+                            if self
+                                .show_sidebar_row(
+                                    ui,
+                                    &recycle_bin,
+                                    "Корзина",
+                                    false,
+                                    false,
+                                    false,
+                                    0,
+                                )
+                                .is_some()
+                            {
+                                navigation_target = Some(recycle_bin);
+                            }
+                        }
+
+                        let this_pc =
+                            PathBuf::from("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+                        if self.sidebar_section(ui, &this_pc, "Этот компьютер", "this-pc", true)
+                        {
+                            for entry in start_page_entries() {
+                                if is_drive_root(&entry.path) {
+                                    if let Some(clicked) =
+                                        self.show_sidebar_tree_item(ui, &entry.path, &entry.name, 0)
+                                    {
+                                        navigation_target = Some(clicked);
+                                    }
+                                }
+                            }
+                        }
+
+                        let network =
+                            PathBuf::from("shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}");
+                        if self.sidebar_section(ui, &network, "Сеть", "network", false) {
+                            if let Some(clicked) = self.show_sidebar_row(
+                                ui,
+                                &network,
+                                "Сетевые папки",
+                                false,
+                                false,
+                                false,
+                                0,
+                            ) {
+                                navigation_target = Some(clicked);
+                            }
+                            if let Some(clicked) = self.show_sidebar_row(
+                                ui,
+                                &network,
+                                "Подключить сетевой диск...",
+                                false,
+                                false,
+                                false,
+                                0,
+                            ) {
+                                navigation_target = Some(clicked);
+                            }
+                        }
+
+                        let linux = PathBuf::from(r"\\wsl.localhost");
+                        if self.sidebar_section(ui, &linux, "Linux", "linux", false) {
+                            if !self.wsl_distributions_loaded {
+                                self.wsl_distributions_loaded = true;
+                                match list_wsl_distributions() {
+                                    Ok(distributions) => self.wsl_distributions = distributions,
+                                    Err(error) => self.error = Some(error),
+                                }
+                            }
+                            for distribution in self.wsl_distributions.clone() {
+                                let path = linux.join(&distribution);
+                                if let Some(clicked) =
+                                    self.show_sidebar_tree_item(ui, &path, &distribution, 0)
+                                {
+                                    navigation_target = Some(clicked);
+                                }
+                            }
+                        }
+
+                        if let Some(path) = user_folder("OneDrive").filter(|path| path.is_dir()) {
+                            if let Some(clicked) =
+                                self.show_sidebar_tree_item(ui, &path, "OneDrive", 0)
+                            {
+                                navigation_target = Some(clicked);
+                            }
+                        }
+                    });
+            });
+        navigation_target
+    }
+
+    fn sidebar_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        label: &str,
+        key: &str,
+        default_open: bool,
+    ) -> bool {
+        let open = *self
+            .sidebar_expanded
+            .entry(key.to_owned())
+            .or_insert(default_open);
+        let label_width = ui
+            .painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(14.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        let rect = sidebar_row_rect(ui, 22.0, label_width + 52.0);
+        let response = ui.interact(
+            rect,
+            ui.make_persistent_id(("sidebar-section", key)),
+            Sense::click(),
+        );
+        ui.painter().rect_filled(
+            rect,
+            7.0,
+            if response.hovered() {
+                Color32::from_rgb(0, 115, 151)
+            } else {
+                Color32::from_rgb(0, 91, 123)
+            },
+        );
+        paint_sidebar_chevron(ui, rect, open, true, 0.0);
+        paint_sidebar_icon(ui, &mut self.icon_cache, path, rect, false);
+        ui.painter().text(
+            egui::pos2(rect.left() + 46.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            Color32::WHITE,
+        );
+        if response.clicked() {
+            self.sidebar_expanded.insert(key.to_owned(), !open);
+        }
+        if response.secondary_clicked() {
+            self.show_item_context_menu(path.to_path_buf());
+        }
+        self.sidebar_expanded
+            .get(key)
+            .copied()
+            .unwrap_or(default_open)
+    }
+
+    fn show_sidebar_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        label: &str,
+        has_children: bool,
+        is_hidden: bool,
+        pinned: bool,
+        depth: usize,
+    ) -> Option<PathBuf> {
+        let key = path.to_string_lossy().to_lowercase();
+        let expanded = *self.sidebar_expanded.entry(key.clone()).or_insert(false);
+        let indent = (depth as f32 * 14.0).min(84.0);
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(14.0),
+                ui.visuals().widgets.inactive.fg_stroke.color,
+            )
+            .size()
+            .x;
+        let rect = sidebar_row_rect(
+            ui,
+            24.0,
+            indent + 44.0 + text_width + if pinned { 32.0 } else { 8.0 },
+        );
+        let arrow_rect = Rect::from_min_max(
+            egui::pos2(rect.left() + indent, rect.top()),
+            egui::pos2(rect.left() + indent + 22.0, rect.bottom()),
+        );
+        let arrow_response = ui.interact(
+            arrow_rect,
+            ui.make_persistent_id(("sidebar-arrow", key.as_str())),
+            if has_children {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if has_children {
+            paint_sidebar_chevron(ui, rect, expanded, false, indent);
+        }
+        let item_rect = Rect::from_min_max(
+            egui::pos2(arrow_rect.right(), rect.top()),
+            rect.right_bottom(),
+        );
+        let response = ui.interact(
+            item_rect,
+            ui.make_persistent_id(("sidebar-item", key.as_str(), label)),
+            Sense::click(),
+        );
+        if response.hovered() || arrow_response.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+            );
+        }
+        paint_sidebar_icon(
+            ui,
+            &mut self.icon_cache,
+            path,
+            rect.translate(Vec2::new(indent, 0.0)),
+            is_hidden,
+        );
+        let label_x = rect.left() + indent + 44.0;
+        let label_right = if pinned {
+            rect.right() - 24.0
+        } else {
+            rect.right() - 4.0
+        };
+        let selected = self.folder.as_deref() == Some(path);
+        let text_color = if selected {
+            Color32::WHITE
+        } else {
+            ui.visuals().widgets.inactive.fg_stroke.color
+        };
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(14.0),
+                text_color,
+            )
+            .size()
+            .x;
+        if selected {
+            let selection_rect = Rect::from_min_max(
+                egui::pos2(label_x - 8.0, rect.top() + 1.0),
+                egui::pos2(
+                    (label_x + text_width + 8.0).min(label_right),
+                    rect.bottom() - 1.0,
+                ),
+            );
+            ui.painter()
+                .rect_filled(selection_rect, 6.0, Color32::from_rgb(0, 91, 123));
+        }
+        ui.painter().text(
+            egui::pos2(label_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            text_color,
+        );
+        if pinned {
+            paint_sidebar_pin(ui, egui::pos2(label_right + 8.0, rect.center().y));
+        }
+        if response.secondary_clicked() {
+            self.show_item_context_menu(path.to_path_buf());
+        }
+        if response.clicked() {
+            return Some(path.to_path_buf());
+        }
+        if has_children && arrow_response.clicked() {
+            self.sidebar_expanded.insert(key, !expanded);
+        }
+        None
+    }
+
+    fn show_sidebar_tree_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        label: &str,
+        depth: usize,
+    ) -> Option<PathBuf> {
+        self.show_sidebar_tree_item_pinned(ui, path, label, depth, false, false)
+    }
+
+    fn show_sidebar_tree_item_pinned(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        label: &str,
+        depth: usize,
+        pinned: bool,
+        hidden: bool,
+    ) -> Option<PathBuf> {
+        let children = if depth < 20 {
+            sidebar_child_directories(path)
+        } else {
+            Vec::new()
+        };
+        let has_children = !children.is_empty();
+        let key = path.to_string_lossy().to_lowercase();
+        let expanded = *self.sidebar_expanded.entry(key.clone()).or_insert(false);
+        let is_hidden = !is_drive_root(path)
+            && (hidden
+                || std::fs::metadata(path)
+                    .ok()
+                    .as_ref()
+                    .is_some_and(|metadata| is_hidden_file(path, Some(metadata))));
+        if self
+            .show_sidebar_row(ui, path, label, has_children, is_hidden, pinned, depth)
+            .is_some()
+        {
+            return Some(path.to_path_buf());
+        }
+        if has_children && expanded {
+            for child in children.into_iter().take(100) {
+                let name = child
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if let Some(clicked) = self.show_sidebar_tree_item(ui, &child, &name, depth + 1) {
+                    return Some(clicked);
+                }
+            }
+        }
+        None
     }
 
     fn show_this_computer(&mut self) {
@@ -2566,22 +2957,68 @@ impl eframe::App for MyApp {
             )
             .show(ui, |ui| {
                 let available_rect = ui.available_rect_before_wrap();
+                let max_sidebar_width = (available_rect.width() - 120.0).max(0.0);
+                let sidebar_width = self
+                    .sidebar_width
+                    .clamp(180.0, 500.0)
+                    .min(max_sidebar_width);
+                let sidebar_rect = Rect::from_min_max(
+                    available_rect.min,
+                    egui::pos2(available_rect.min.x + sidebar_width, available_rect.max.y),
+                );
+                let mut sidebar_target = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(sidebar_rect), |ui| {
+                    ui.set_clip_rect(sidebar_rect);
+                    sidebar_target = self.show_sidebar(ui);
+                });
+                let resize_rect = Rect::from_min_max(
+                    egui::pos2(sidebar_rect.max.x - 2.0, available_rect.min.y),
+                    egui::pos2(sidebar_rect.max.x + 3.0, available_rect.max.y),
+                );
+                let resize_response = ui.interact(
+                    resize_rect,
+                    ui.make_persistent_id("folder_sidebar_resize"),
+                    Sense::drag(),
+                );
+                if resize_response.hovered() || resize_response.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if resize_response.drag_started() {
+                    self.sidebar_resize_start_width = Some(self.sidebar_width);
+                }
+                if resize_response.dragged() {
+                    if let Some(start_width) = self.sidebar_resize_start_width {
+                        self.sidebar_width = (start_width + resize_response.drag_delta().x)
+                            .clamp(180.0, 500.0)
+                            .min(max_sidebar_width);
+                    }
+                }
+                if resize_response.drag_stopped() {
+                    self.sidebar_resize_start_width = None;
+                }
+                let content_min = egui::pos2(resize_rect.max.x, available_rect.min.y);
+                let content_rect = Rect::from_min_max(content_min, available_rect.max);
+                ui.painter().vline(
+                    resize_rect.center().x,
+                    sidebar_rect.top()..=sidebar_rect.bottom(),
+                    egui::Stroke::new(1.0, Color32::from_rgb(50, 50, 50)),
+                );
                 let left_margin = if self.folder.is_some() { 16.0 } else { 0.0 };
                 let margin_response = (left_margin > 0.0).then(|| {
                     ui.interact(
                         Rect::from_min_max(
-                            available_rect.min,
-                            available_rect.min + Vec2::new(left_margin, available_rect.height()),
+                            content_rect.min,
+                            content_rect.min + Vec2::new(left_margin, content_rect.height()),
                         ),
                         ui.make_persistent_id("folder_page_left_margin"),
                         Sense::click(),
                     )
                 });
-                let content_rect = Rect::from_min_max(
-                    available_rect.min + Vec2::new(left_margin, 0.0),
-                    available_rect.max,
+                let folder_rect = Rect::from_min_max(
+                    content_rect.min + Vec2::new(left_margin, 0.0),
+                    content_rect.max,
                 );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(folder_rect), |ui| {
                     self.show_folder_page(ui)
                 });
                 if margin_response.is_some_and(|response| response.secondary_clicked()) {
@@ -2589,6 +3026,11 @@ impl eframe::App for MyApp {
                         PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
                     });
                     self.show_folder_background_context_menu(background);
+                }
+                if let Some(path) = sidebar_target {
+                    if !path.to_string_lossy().starts_with("shell:::") {
+                        self.open_folder(path);
+                    }
                 }
             });
 
@@ -3171,6 +3613,251 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
     });
     Ok((entries, warnings))
+}
+
+fn sidebar_row_rect(ui: &mut egui::Ui, height: f32, content_width: f32) -> Rect {
+    let width = ui.available_width().max(content_width);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    rect
+}
+
+fn paint_sidebar_icon(
+    ui: &egui::Ui,
+    cache: &mut HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
+    path: &Path,
+    row_rect: Rect,
+    is_hidden: bool,
+) {
+    let cache_path = path.to_path_buf();
+    let texture = cache.entry((cache_path.clone(), false)).or_insert_with(|| {
+        load_shell_icon(path).map(|image| {
+            ui.ctx().load_texture(
+                format!("sidebar-icon-{}", cache_path.display()),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        })
+    });
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(row_rect.left() + 34.0, row_rect.center().y),
+        Vec2::splat(16.0),
+    );
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            icon_rect,
+            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            if is_hidden {
+                Color32::from_white_alpha(128)
+            } else {
+                Color32::WHITE
+            },
+        );
+    } else {
+        let path_text = path.to_string_lossy().to_lowercase();
+        let center = icon_rect.center();
+        if path_text.contains("679f85cb") {
+            ui.painter().text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "★",
+                egui::FontId::proportional(17.0),
+                Color32::from_rgb(0, 174, 239),
+            );
+            return;
+        }
+        if path_text.contains("20d04fe0") {
+            let screen = Rect::from_center_size(center, Vec2::new(14.0, 10.0));
+            ui.painter()
+                .rect_filled(screen, 1.0, Color32::from_rgb(49, 174, 229));
+            ui.painter().line_segment(
+                [
+                    egui::pos2(center.x, center.y + 5.0),
+                    egui::pos2(center.x, center.y + 7.0),
+                ],
+                egui::Stroke::new(1.5, Color32::from_rgb(190, 210, 220)),
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(center.x - 4.0, center.y + 7.0),
+                    egui::pos2(center.x + 4.0, center.y + 7.0),
+                ],
+                egui::Stroke::new(1.5, Color32::from_rgb(190, 210, 220)),
+            );
+            return;
+        }
+        if path_text.contains("f02c1a0d") {
+            let color = Color32::from_rgb(67, 174, 220);
+            for point in [
+                center + Vec2::new(-4.0, -2.0),
+                center + Vec2::new(4.0, -2.0),
+                center + Vec2::new(0.0, 4.0),
+            ] {
+                ui.painter()
+                    .circle_filled(point, 2.2, Color32::from_rgb(20, 20, 20));
+                ui.painter()
+                    .circle_stroke(point, 2.2, egui::Stroke::new(1.5, color));
+            }
+            ui.painter().line_segment(
+                [
+                    center + Vec2::new(-2.2, -2.0),
+                    center + Vec2::new(2.2, -2.0),
+                ],
+                egui::Stroke::new(1.2, color),
+            );
+            ui.painter().line_segment(
+                [center + Vec2::new(-3.0, 0.0), center + Vec2::new(-1.0, 2.0)],
+                egui::Stroke::new(1.2, color),
+            );
+            ui.painter().line_segment(
+                [center + Vec2::new(3.0, 0.0), center + Vec2::new(1.0, 2.0)],
+                egui::Stroke::new(1.2, color),
+            );
+            return;
+        }
+        if path_text.starts_with(r"\\wsl.localhost") {
+            ui.painter().circle_filled(
+                center + Vec2::new(0.0, 1.0),
+                6.5,
+                Color32::from_rgb(25, 25, 25),
+            );
+            ui.painter()
+                .circle_filled(center + Vec2::new(0.0, -4.0), 4.0, Color32::WHITE);
+            ui.painter().circle_filled(
+                center + Vec2::new(0.0, 1.0),
+                2.0,
+                Color32::from_rgb(25, 25, 25),
+            );
+            ui.painter().circle_filled(
+                center + Vec2::new(-3.5, 6.0),
+                1.5,
+                Color32::from_rgb(240, 180, 40),
+            );
+            ui.painter().circle_filled(
+                center + Vec2::new(3.5, 6.0),
+                1.5,
+                Color32::from_rgb(240, 180, 40),
+            );
+            return;
+        }
+        let alpha = if is_hidden { 128 } else { 255 };
+        let folder = Rect::from_min_size(
+            egui::pos2(icon_rect.left() + 1.0, icon_rect.top() + 4.0),
+            Vec2::new(14.0, 10.0),
+        );
+        ui.painter().rect_filled(
+            folder,
+            2.0,
+            Color32::from_rgba_unmultiplied(235, 184, 70, alpha),
+        );
+    }
+}
+
+fn paint_sidebar_chevron(ui: &egui::Ui, rect: Rect, expanded: bool, section: bool, indent: f32) {
+    let center = egui::pos2(rect.left() + indent + 10.0, rect.center().y);
+    let color = if section {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(190, 190, 190)
+    };
+    let (first, second, third) = if expanded {
+        (
+            egui::pos2(center.x - 3.0, center.y - 1.5),
+            egui::pos2(center.x, center.y + 1.5),
+            egui::pos2(center.x + 3.0, center.y - 1.5),
+        )
+    } else {
+        (
+            egui::pos2(center.x - 1.5, center.y - 3.0),
+            egui::pos2(center.x + 1.5, center.y),
+            egui::pos2(center.x - 1.5, center.y + 3.0),
+        )
+    };
+    let stroke = egui::Stroke::new(1.5, color);
+    ui.painter().line_segment([first, second], stroke);
+    ui.painter().line_segment([second, third], stroke);
+}
+
+fn paint_sidebar_pin(ui: &egui::Ui, center: egui::Pos2) {
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        "📌",
+        egui::FontId::proportional(14.0),
+        Color32::WHITE,
+    );
+}
+
+fn user_folder(name: &str) -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|profile| PathBuf::from(profile).join(name))
+}
+
+fn prioritize_quick_access_folders(folders: &mut [context_menu::QuickAccessFolder]) {
+    let preferred = ["Desktop", "Downloads", "Documents"]
+        .into_iter()
+        .filter_map(user_folder)
+        .map(|path| path.to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>();
+    folders.sort_by_key(|folder| {
+        let path = PathBuf::from(&folder.path).to_string_lossy().to_lowercase();
+        preferred
+            .iter()
+            .position(|preferred| preferred == &path)
+            .unwrap_or(preferred.len())
+    });
+}
+
+#[cfg(windows)]
+fn list_wsl_distributions() -> Result<Vec<String>, String> {
+    let output = std::process::Command::new("wsl.exe")
+        .args(["--list", "--quiet"])
+        .output()
+        .map_err(|error| format!("Не удалось получить список дистрибутивов WSL: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Команда wsl.exe --list --quiet завершилась с ошибкой (код {:?}).",
+            output.status.code()
+        ));
+    }
+    let utf16 = output
+        .stdout
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    let distributions = String::from_utf16_lossy(&utf16)
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|line| line.trim().trim_matches('\0').to_owned())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    if distributions.is_empty() {
+        return Err(String::from("WSL не сообщил установленные дистрибутивы."));
+    }
+    Ok(distributions)
+}
+
+#[cfg(not(windows))]
+fn list_wsl_distributions() -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+}
+
+fn sidebar_child_directories(path: &Path) -> Vec<PathBuf> {
+    let mut directories = std::fs::read_dir(path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|entry| entry.is_dir())
+        .collect::<Vec<_>>();
+    directories.sort_by_key(|entry| {
+        entry
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    });
+    directories
 }
 
 #[cfg(windows)]

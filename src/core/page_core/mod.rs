@@ -659,6 +659,8 @@ impl crate::MyApp {
     pub(crate) fn refresh_folder(&mut self) {
         if let Some(folder) = self.folder.clone() {
             self.open_folder(folder);
+        } else {
+            self.request_drive_refresh();
         }
     }
 

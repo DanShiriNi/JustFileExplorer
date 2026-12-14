@@ -64,6 +64,39 @@ impl crate::MyApp {
         self.activate_tab(tab_id);
     }
 
+    pub(crate) fn cycle_focused_tab(&mut self, reverse: bool) {
+        if let Some(tab_id) = self.pane_root.cycle_tab(self.focused_pane_id, reverse) {
+            self.activate_tab(tab_id);
+        }
+    }
+
+    pub(crate) fn split_focused_pane_right(&mut self) {
+        self.sync_active_tab();
+        let Some(mut tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == self.active_tab_id)
+            .cloned()
+        else {
+            return;
+        };
+        let target_pane = self.focused_pane_id;
+        let new_pane_id = unique_id();
+        tab.id = unique_id();
+        let tab_id = tab.id;
+        if self.pane_root.split_with_tab(
+            target_pane,
+            new_pane_id,
+            tab_id,
+            SplitOrientation::Vertical,
+            false,
+        ) {
+            self.tabs.push(tab);
+            self.focused_pane_id = new_pane_id;
+            self.activate_tab(tab_id);
+        }
+    }
+
     pub(crate) fn close_tab(&mut self, tab_id: u64) {
         if self.tabs.len() <= 1 {
             if self.close_window_on_last_tab_shared.load(Ordering::Relaxed) {

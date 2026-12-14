@@ -308,6 +308,33 @@ impl PaneNode {
         }
     }
 
+    pub(crate) fn cycle_tab(&mut self, pane_id: u64, reverse: bool) -> Option<u64> {
+        match self {
+            Self::Leaf {
+                id,
+                tabs,
+                selected_tab,
+                ..
+            } if *id == pane_id && !tabs.is_empty() => {
+                let current = selected_tab
+                    .and_then(|selected| tabs.iter().position(|tab| *tab == selected))
+                    .unwrap_or(0);
+                let next = if reverse {
+                    (current + tabs.len() - 1) % tabs.len()
+                } else {
+                    (current + 1) % tabs.len()
+                };
+                let tab_id = tabs[next];
+                *selected_tab = Some(tab_id);
+                Some(tab_id)
+            }
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .cycle_tab(pane_id, reverse)
+                .or_else(|| second.cycle_tab(pane_id, reverse)),
+        }
+    }
+
     pub(crate) fn split_with_tab(
         &mut self,
         target_pane: u64,

@@ -1108,6 +1108,30 @@ impl eframe::App for crate::MyApp {
         self.process_tab_transfers(&ctx);
         self.sync_focused_tab();
         self.show_settings_window(&ctx);
+        let (new_tab, close_tab, next_tab, previous_tab, split_pane, refresh) = ui.input(|input| {
+            let shortcut = input.modifiers.ctrl || input.modifiers.command;
+            (
+                shortcut && input.key_pressed(egui::Key::T),
+                shortcut && input.key_pressed(egui::Key::W),
+                shortcut && input.key_pressed(egui::Key::Tab) && !input.modifiers.shift,
+                shortcut && input.key_pressed(egui::Key::Tab) && input.modifiers.shift,
+                shortcut && input.modifiers.shift && input.key_pressed(egui::Key::E),
+                input.key_pressed(egui::Key::F5),
+            )
+        });
+        if new_tab {
+            self.add_tab(self.focused_pane_id);
+        } else if close_tab {
+            if let Some(tab_id) = self.selected_tab_in_pane(self.focused_pane_id) {
+                self.close_tab(tab_id);
+            }
+        } else if next_tab || previous_tab {
+            self.cycle_focused_tab(previous_tab);
+        } else if split_pane {
+            self.split_focused_pane_right();
+        } else if refresh {
+            self.refresh_folder();
+        }
         self.handle_file_navigation_keys(ui);
         let (egui_copy, egui_cut, egui_paste) = ui.input(|input| {
             let shortcut = input.modifiers.ctrl || input.modifiers.command;

@@ -78,6 +78,17 @@
     }
 
     #[test]
+    fn cycling_tabs_wraps_in_both_directions() {
+        let mut panes = PaneNode::leaf(1, 10);
+        assert!(panes.add_tab(1, 11));
+        panes.select_tab(1, 10);
+
+        assert_eq!(panes.cycle_tab(1, false), Some(11));
+        assert_eq!(panes.cycle_tab(1, false), Some(10));
+        assert_eq!(panes.cycle_tab(1, true), Some(11));
+    }
+
+    #[test]
     fn tab_drop_preview_index_matches_the_target_position() {
         let rects = [
             (

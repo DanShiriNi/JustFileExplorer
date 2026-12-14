@@ -5394,7 +5394,7 @@ fn draw_item_icon(
             })
         });
     if let Some(texture) = texture {
-        let icon_size = fit_icon_size(texture.size_vec2(), size);
+        let icon_size = fit_icon_size(texture.resolution_vec2(), size);
         let tint = if is_hidden {
             Color32::from_white_alpha(128)
         } else {

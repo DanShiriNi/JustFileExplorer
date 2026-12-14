@@ -4874,12 +4874,25 @@ impl MyApp {
                     ui.make_persistent_id(("new_folder_tab", *id)),
                     Sense::click(),
                 );
+                ui.painter().rect_filled(
+                    add_rect,
+                    4.0,
+                    if add_response.hovered() {
+                        Color32::from_rgb(52, 52, 52)
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                );
                 ui.painter().text(
                     add_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "+",
                     egui::FontId::proportional(18.0),
-                    Color32::LIGHT_GRAY,
+                    if add_response.hovered() {
+                        Color32::WHITE
+                    } else {
+                        Color32::LIGHT_GRAY
+                    },
                 );
                 if add_response.clicked() {
                     self.focused_pane_id = *id;

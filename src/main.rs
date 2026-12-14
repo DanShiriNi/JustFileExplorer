@@ -467,13 +467,17 @@ impl MyApp {
 
                         let quick_access =
                             PathBuf::from("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
-                        if self.sidebar_section(
+                        let (quick_access_open, quick_access_clicked) = self.sidebar_section(
                             ui,
                             &quick_access,
                             "Быстрый доступ",
                             "quick-access",
                             true,
-                        ) {
+                        );
+                        if quick_access_clicked {
+                            navigation_target = Some(quick_access.clone());
+                        }
+                        if quick_access_open {
                             for folder in self.quick_access_folders.clone() {
                                 let path = PathBuf::from(&folder.path);
                                 if path.is_dir() {
@@ -513,8 +517,12 @@ impl MyApp {
 
                         let this_pc =
                             PathBuf::from("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
-                        if self.sidebar_section(ui, &this_pc, "Этот компьютер", "this-pc", true)
-                        {
+                        let (this_pc_open, this_pc_clicked) =
+                            self.sidebar_section(ui, &this_pc, "Этот компьютер", "this-pc", true);
+                        if this_pc_clicked {
+                            self.show_this_computer();
+                        }
+                        if this_pc_open {
                             for entry in self.drive_entries.clone() {
                                 if is_drive_root(&entry.path) {
                                     if let Some(clicked) =
@@ -528,7 +536,12 @@ impl MyApp {
 
                         let network =
                             PathBuf::from("shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}");
-                        if self.sidebar_section(ui, &network, "Сеть", "network", false) {
+                        let (network_open, network_clicked) =
+                            self.sidebar_section(ui, &network, "Сеть", "network", false);
+                        if network_clicked {
+                            navigation_target = Some(network.clone());
+                        }
+                        if network_open {
                             if let Some(clicked) = self.show_sidebar_row(
                                 ui,
                                 &network,
@@ -554,7 +567,12 @@ impl MyApp {
                         }
 
                         let linux = PathBuf::from(r"\\wsl.localhost");
-                        if self.sidebar_section(ui, &linux, "Linux", "linux", false) {
+                        let (linux_open, linux_clicked) =
+                            self.sidebar_section(ui, &linux, "Linux", "linux", false);
+                        if linux_clicked {
+                            navigation_target = Some(linux.clone());
+                        }
+                        if linux_open {
                             if !self.wsl_distributions_loaded {
                                 self.wsl_distributions_loaded = true;
                                 match list_wsl_distributions() {
@@ -591,7 +609,7 @@ impl MyApp {
         label: &str,
         key: &str,
         default_open: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let open = *self
             .sidebar_expanded
             .entry(key.to_owned())
@@ -606,15 +624,29 @@ impl MyApp {
             .size()
             .x;
         let rect = sidebar_row_rect(ui, 22.0, label_width + 52.0);
-        let response = ui.interact(
-            rect,
-            ui.make_persistent_id(("sidebar-section", key)),
+        let arrow_rect = Rect::from_min_max(
+            rect.min,
+            egui::pos2((rect.left() + 22.0).min(rect.right()), rect.bottom()),
+        );
+        let arrow_response = ui.interact(
+            arrow_rect,
+            ui.make_persistent_id(("sidebar-section-arrow", key)),
             Sense::click(),
         );
+        let title_rect = Rect::from_min_max(
+            egui::pos2(arrow_rect.right(), rect.top()),
+            rect.right_bottom(),
+        );
+        let title_response = ui.interact(
+            title_rect,
+            ui.make_persistent_id(("sidebar-section-title", key)),
+            Sense::click(),
+        );
+        let hovered = arrow_response.hovered() || title_response.hovered();
         ui.painter().rect_filled(
             rect,
             7.0,
-            if response.hovered() {
+            if hovered {
                 Color32::from_rgb(0, 115, 151)
             } else {
                 Color32::from_rgb(0, 91, 123)
@@ -637,19 +669,18 @@ impl MyApp {
             egui::FontId::proportional(14.0),
             Color32::WHITE,
         );
-        if response.clicked() {
+        if arrow_response.clicked() {
             self.sidebar_expanded.insert(key.to_owned(), !open);
-            if key == "this-pc" {
-                self.show_this_computer();
-            }
         }
-        if response.secondary_clicked() {
+        if title_response.secondary_clicked() || arrow_response.secondary_clicked() {
             self.show_item_context_menu(path.to_path_buf());
         }
-        self.sidebar_expanded
+        let expanded = self
+            .sidebar_expanded
             .get(key)
             .copied()
-            .unwrap_or(default_open)
+            .unwrap_or(default_open);
+        (expanded, title_response.clicked())
     }
 
     fn show_sidebar_row(
@@ -3202,7 +3233,14 @@ impl eframe::App for MyApp {
                     self.show_folder_background_context_menu(background);
                 }
                 if let Some(path) = sidebar_target {
-                    if !path.to_string_lossy().starts_with("shell:::") {
+                    let shell_path = path.to_string_lossy();
+                    if shell_path
+                        .eq_ignore_ascii_case("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+                        || shell_path
+                            .eq_ignore_ascii_case("shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}")
+                    {
+                        self.error = open_file_with_default_app(&path).err();
+                    } else if !shell_path.starts_with("shell:::") {
                         self.open_folder(path);
                     }
                 }

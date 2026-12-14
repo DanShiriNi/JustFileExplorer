@@ -490,10 +490,11 @@ impl MyApp {
             )
             .size()
             .x;
+        let icon_label_gap = if pinned { 48.0 } else { 44.0 };
         let rect = sidebar_row_rect(
             ui,
             24.0,
-            indent + 44.0 + text_width + if pinned { 32.0 } else { 8.0 },
+            indent + icon_label_gap + text_width + if pinned { 32.0 } else { 8.0 },
         );
         let arrow_rect = Rect::from_min_max(
             egui::pos2(rect.left() + indent, rect.top()),
@@ -543,7 +544,7 @@ impl MyApp {
             rect.translate(Vec2::new(indent, 0.0)),
             is_hidden,
         );
-        let label_x = rect.left() + indent + 44.0;
+        let label_x = rect.left() + indent + icon_label_gap;
         let label_right = if pinned {
             rect.right() - 24.0
         } else {

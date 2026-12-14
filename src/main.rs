@@ -734,6 +734,7 @@ struct MyApp {
     path_text: String,
     folder_icon_path: Option<PathBuf>,
     folder_icon: Option<egui::TextureHandle>,
+    sidebar_icon_cache: HashMap<PathBuf, Option<egui::TextureHandle>>,
     sidebar_expanded: HashMap<String, bool>,
     sidebar_children_cache: HashMap<PathBuf, (Vec<PathBuf>, Instant)>,
     sidebar_children_pending: HashSet<PathBuf>,
@@ -887,6 +888,7 @@ impl MyApp {
             path_text: String::new(),
             folder_icon_path: None,
             folder_icon: None,
+            sidebar_icon_cache: HashMap::new(),
             sidebar_expanded: HashMap::new(),
             sidebar_children_cache: HashMap::new(),
             sidebar_children_pending: HashSet::new(),
@@ -1204,7 +1206,7 @@ impl MyApp {
                             egui::TextureOptions::LINEAR,
                         )
                     });
-                    self.icon_cache.insert((path, false), texture);
+                    self.sidebar_icon_cache.insert(path, texture);
                 }
                 BackgroundResult::QuickAccess(Ok(mut folders)) => {
                     prioritize_quick_access_folders(&mut folders);
@@ -1488,7 +1490,7 @@ impl MyApp {
         paint_sidebar_chevron(ui, rect, open, true, 0.0);
         paint_sidebar_icon(
             ui,
-            &mut self.icon_cache,
+            &mut self.sidebar_icon_cache,
             &mut self.sidebar_icon_pending,
             &self.shell_sender,
             path,
@@ -1587,7 +1589,7 @@ impl MyApp {
         }
         paint_sidebar_icon(
             ui,
-            &mut self.icon_cache,
+            &mut self.sidebar_icon_cache,
             &mut self.sidebar_icon_pending,
             &self.shell_sender,
             path,
@@ -5918,7 +5920,7 @@ fn sidebar_row_rect(ui: &mut egui::Ui, height: f32, content_width: f32) -> Rect 
 
 fn paint_sidebar_icon(
     ui: &egui::Ui,
-    cache: &mut HashMap<(PathBuf, bool), Option<egui::TextureHandle>>,
+    cache: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
     pending: &mut HashSet<PathBuf>,
     sender: &Sender<ShellTask>,
     path: &Path,
@@ -5926,7 +5928,7 @@ fn paint_sidebar_icon(
     is_hidden: bool,
 ) {
     let cache_path = path.to_path_buf();
-    if !cache.contains_key(&(cache_path.clone(), false)) && pending.insert(cache_path.clone()) {
+    if !cache.contains_key(&cache_path) && pending.insert(cache_path.clone()) {
         if sender
             .send(ShellTask::SidebarIcon(cache_path.clone()))
             .is_err()
@@ -5938,7 +5940,7 @@ fn paint_sidebar_icon(
         egui::pos2(row_rect.left() + 34.0, row_rect.center().y),
         Vec2::splat(16.0),
     );
-    if let Some(Some(texture)) = cache.get(&(cache_path, false)) {
+    if let Some(Some(texture)) = cache.get(&cache_path) {
         ui.painter().image(
             texture.id(),
             icon_rect,

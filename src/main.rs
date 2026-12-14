@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use eframe::egui::{self, Color32, Rect, Sense, Vec2};
@@ -24,6 +24,14 @@ struct FileEntry {
     created: Option<SystemTime>,
     modified: Option<SystemTime>,
     is_dir: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct FolderSnapshotEntry {
+    path: PathBuf,
+    is_dir: bool,
+    modified: Option<SystemTime>,
+    len: u64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -121,6 +129,8 @@ impl DisplayMode {
 struct MyApp {
     folder: Option<PathBuf>,
     entries: Vec<FileEntry>,
+    folder_snapshot: Vec<FolderSnapshotEntry>,
+    last_folder_check: Instant,
     mode: DisplayMode,
     sort_criterion: SortCriterion,
     sort_direction: SortDirection,
@@ -144,6 +154,8 @@ impl MyApp {
         Self {
             folder: None,
             entries: start_page_entries(),
+            folder_snapshot: Vec::new(),
+            last_folder_check: Instant::now(),
             mode: DisplayMode::default(),
             sort_criterion: SortCriterion::default(),
             sort_direction: SortDirection::default(),
@@ -177,6 +189,12 @@ impl MyApp {
                 self.editing_path = false;
                 self.folder_icon_path = None;
                 self.entries = entries;
+                self.folder_snapshot = self
+                    .folder
+                    .as_deref()
+                    .and_then(|path| read_folder_snapshot(path).ok())
+                    .unwrap_or_default();
+                self.last_folder_check = Instant::now();
                 self.sort_entries();
                 self.selected = None;
                 self.rename_target = None;
@@ -195,6 +213,8 @@ impl MyApp {
     fn show_this_computer(&mut self) {
         self.folder = None;
         self.entries = start_page_entries();
+        self.folder_snapshot.clear();
+        self.last_folder_check = Instant::now();
         self.sort_entries();
         self.path_text.clear();
         self.editing_path = false;
@@ -219,6 +239,26 @@ impl MyApp {
     fn refresh_folder(&mut self) {
         if let Some(folder) = self.folder.clone() {
             self.open_folder(folder);
+        }
+    }
+
+    fn check_folder_changes(&mut self) {
+        if self.last_folder_check.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_folder_check = Instant::now();
+
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        match read_folder_snapshot(&folder) {
+            Ok(snapshot) if snapshot != self.folder_snapshot => {
+                self.open_folder(folder);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                self.open_folder(folder);
+            }
         }
     }
 
@@ -1632,6 +1672,8 @@ impl eframe::App for MyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(egui::Visuals::dark());
+        ctx.request_repaint_after(Duration::from_millis(500));
+        self.check_folder_changes();
         self.refresh_folder_icon(&ctx);
         self.show_title_bar(ui);
 
@@ -1965,6 +2007,35 @@ fn start_page_entries() -> Vec<FileEntry> {
         modified: None,
         is_dir: true,
     }]
+}
+
+fn read_folder_snapshot(folder: &Path) -> Result<Vec<FolderSnapshotEntry>, String> {
+    let directory = std::fs::read_dir(folder)
+        .map_err(|error| format!("Не удалось прочитать папку {}: {error}", folder.display()))?;
+    let mut entries = Vec::new();
+
+    for item in directory {
+        let item = match item {
+            Ok(item) => item,
+            Err(_) => continue,
+        };
+        let is_dir = item
+            .file_type()
+            .map(|file_type| file_type.is_dir())
+            .unwrap_or(false);
+        let metadata = item.metadata().ok();
+        entries.push(FolderSnapshotEntry {
+            path: item.path(),
+            is_dir,
+            modified: metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok()),
+            len: metadata.map(|metadata| metadata.len()).unwrap_or(0),
+        });
+    }
+
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
 }
 
 fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<PathBuf>), String> {

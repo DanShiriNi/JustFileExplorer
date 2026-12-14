@@ -2374,9 +2374,11 @@ impl MyApp {
             if group_order != std::cmp::Ordering::Equal {
                 return group_order;
             }
-            let directory_order = right.is_dir.cmp(&left.is_dir);
-            if directory_order != std::cmp::Ordering::Equal {
-                return directory_order;
+            if criterion != SortCriterion::Weight {
+                let directory_order = right.is_dir.cmp(&left.is_dir);
+                if directory_order != std::cmp::Ordering::Equal {
+                    return directory_order;
+                }
             }
             let result = match criterion {
                 SortCriterion::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),

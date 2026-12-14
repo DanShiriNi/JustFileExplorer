@@ -2833,11 +2833,17 @@ impl MyApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        for mode in [DisplayMode::LargeIcons, DisplayMode::List] {
+                        for mode in [
+                            DisplayMode::LargeIcons,
+                            DisplayMode::List,
+                            DisplayMode::Weight,
+                        ] {
                             let (rect, response) =
                                 ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
                             let tooltip = if mode == DisplayMode::List {
                                 "Список"
+                            } else if mode == DisplayMode::Weight {
+                                "Вес элементов"
                             } else {
                                 "Большие значки"
                             };
@@ -2865,6 +2871,32 @@ impl MyApp {
                                     let end = rect.center() + Vec2::new(6.0, y);
                                     ui.painter().line_segment([start, end], (1.5, color));
                                 }
+                            } else if mode == DisplayMode::Weight {
+                                let center = rect.center();
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        center + Vec2::new(-7.0, -7.0),
+                                        center + Vec2::new(2.0, 7.0),
+                                    ),
+                                    0.5,
+                                    color,
+                                );
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        center + Vec2::new(3.0, -7.0),
+                                        center + Vec2::new(7.0, -1.0),
+                                    ),
+                                    0.5,
+                                    color,
+                                );
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        center + Vec2::new(3.0, 0.0),
+                                        center + Vec2::new(7.0, 7.0),
+                                    ),
+                                    0.5,
+                                    color,
+                                );
                             } else {
                                 for x in [-4.0, 4.0] {
                                     for y in [-4.0, 4.0] {

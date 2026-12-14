@@ -4019,104 +4019,127 @@ impl MyApp {
                 ui.painter()
                     .rect_filled(header_rect, 0.0, Color32::from_rgb(25, 25, 25));
                 let tab_ids = tabs.clone();
-                let usable_width = (header_rect.width() - 42.0).max(0.0);
+                let tab_area_rect = Rect::from_min_max(
+                    header_rect.min,
+                    egui::pos2(header_rect.max.x - 42.0, header_rect.max.y),
+                );
                 let tab_width = if tab_ids.is_empty() {
                     0.0
                 } else {
-                    ((usable_width - tab_ids.len() as f32 * 3.0) / tab_ids.len() as f32)
-                        .clamp(20.0, 190.0)
+                    190.0
                 };
-                let mut x = header_rect.min.x + 5.0;
-                for tab_id in tab_ids {
-                    let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
-                        continue;
-                    };
-                    let width = tab_width;
-                    if width < 24.0 {
-                        break;
-                    }
-                    let show_close = width >= 58.0;
-                    let close_rect = if show_close {
-                        Rect::from_min_max(
-                            egui::pos2(x + width - 25.0, header_rect.min.y + 4.0),
-                            egui::pos2(x + width - 3.0, header_rect.max.y - 4.0),
-                        )
-                    } else {
-                        Rect::from_min_size(header_rect.min, Vec2::ZERO)
-                    };
-                    let title_rect = Rect::from_min_max(
-                        egui::pos2(x, header_rect.min.y + 2.0),
-                        egui::pos2(
-                            if show_close {
-                                close_rect.min.x
-                            } else {
-                                x + width
-                            },
-                            header_rect.max.y - 2.0,
-                        ),
-                    );
-                    let is_selected = Some(tab_id) == *selected_tab;
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(
-                            egui::pos2(x, header_rect.min.y + 3.0),
-                            egui::pos2(x + width, header_rect.max.y),
-                        ),
-                        egui::CornerRadius::same(5),
-                        if is_selected {
-                            Color32::from_rgb(48, 48, 48)
-                        } else {
-                            Color32::from_rgb(32, 32, 32)
-                        },
-                    );
-                    let tab_response = ui.interact(
-                        title_rect,
-                        ui.make_persistent_id(("folder_tab", tab_id)),
-                        Sense::click_and_drag(),
-                    );
-                    ui.painter().text(
-                        title_rect.shrink2(Vec2::new(5.0, 0.0)).left_center(),
-                        egui::Align2::LEFT_CENTER,
-                        Self::tab_title(tab),
-                        egui::FontId::proportional(13.0),
-                        Color32::from_rgb(225, 225, 225),
-                    );
-                    tab_response
-                        .clone()
-                        .on_hover_text(tab.folder.as_ref().map_or_else(
-                            || "Этот компьютер".to_owned(),
-                            |path| path.display().to_string(),
-                        ));
-                    if tab_response.clicked() {
-                        *selected_tab = Some(tab_id);
-                        self.focused_pane_id = *id;
-                        self.activate_tab(tab_id);
-                    }
-                    if tab_response.drag_started() {
-                        self.local_tab_drag = Some(tab_id);
-                    }
-                    if show_close {
-                        let close_response = ui.interact(
-                            close_rect,
-                            ui.make_persistent_id(("close_folder_tab", tab_id)),
-                            Sense::click(),
-                        );
-                        ui.painter().text(
-                            close_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "×",
-                            egui::FontId::proportional(16.0),
-                            if close_response.hovered() {
-                                Color32::WHITE
-                            } else {
-                                Color32::GRAY
-                            },
-                        );
-                        if close_response.clicked() {
-                            self.pending_tab_actions.push(TabAction::Close(tab_id));
-                        }
-                    }
-                    x += width + 3.0;
-                }
+                ui.push_id(("folder_tab_bar", *id), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(tab_area_rect), |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("folder_tabs", *id))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_height(header_height - 6.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    ui.add_space(2.0);
+                                    for tab_id in tab_ids {
+                                        let Some(tab) =
+                                            self.tabs.iter().find(|tab| tab.id == tab_id)
+                                        else {
+                                            continue;
+                                        };
+                                        let width = tab_width;
+                                        if width < 24.0 {
+                                            break;
+                                        }
+                                        let tab_height = (header_height - 6.0).max(24.0);
+                                        let (tab_rect, tab_response) = ui.allocate_exact_size(
+                                            Vec2::new(width, tab_height),
+                                            Sense::click_and_drag(),
+                                        );
+                                        let is_selected = Some(tab_id) == *selected_tab;
+                                        ui.painter().rect_filled(
+                                            tab_rect,
+                                            egui::CornerRadius::same(5),
+                                            if is_selected {
+                                                Color32::from_rgb(48, 48, 48)
+                                            } else {
+                                                Color32::from_rgb(32, 32, 32)
+                                            },
+                                        );
+                                        let show_close = width >= 58.0;
+                                        let close_rect = if show_close {
+                                            Rect::from_min_max(
+                                                egui::pos2(
+                                                    tab_rect.max.x - 25.0,
+                                                    tab_rect.min.y + 1.0,
+                                                ),
+                                                egui::pos2(
+                                                    tab_rect.max.x - 3.0,
+                                                    tab_rect.max.y - 1.0,
+                                                ),
+                                            )
+                                        } else {
+                                            Rect::from_min_size(tab_rect.min, Vec2::ZERO)
+                                        };
+                                        let title_rect = Rect::from_min_max(
+                                            tab_rect.min,
+                                            egui::pos2(
+                                                if show_close {
+                                                    close_rect.min.x
+                                                } else {
+                                                    tab_rect.max.x
+                                                },
+                                                tab_rect.max.y,
+                                            ),
+                                        );
+                                        ui.painter().text(
+                                            title_rect.shrink2(Vec2::new(5.0, 0.0)).left_center(),
+                                            egui::Align2::LEFT_CENTER,
+                                            Self::tab_title(tab),
+                                            egui::FontId::proportional(13.0),
+                                            Color32::from_rgb(225, 225, 225),
+                                        );
+                                        tab_response
+                                            .clone()
+                                            .on_hover_text(tab.folder.as_ref().map_or_else(
+                                                || "Этот компьютер".to_owned(),
+                                                |path| path.display().to_string(),
+                                            ));
+                                        if tab_response.clicked() {
+                                            *selected_tab = Some(tab_id);
+                                            self.focused_pane_id = *id;
+                                            self.activate_tab(tab_id);
+                                        }
+                                        if tab_response.drag_started() {
+                                            self.local_tab_drag = Some(tab_id);
+                                        }
+                                        if show_close {
+                                            let close_response = ui.interact(
+                                                close_rect,
+                                                ui.make_persistent_id((
+                                                    "close_folder_tab",
+                                                    tab_id,
+                                                )),
+                                                Sense::click(),
+                                            );
+                                            ui.painter().text(
+                                                close_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "×",
+                                                egui::FontId::proportional(16.0),
+                                                if close_response.hovered() {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::GRAY
+                                                },
+                                            );
+                                            if close_response.clicked() {
+                                                self.pending_tab_actions
+                                                    .push(TabAction::Close(tab_id));
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                });
                 let add_rect = Rect::from_min_max(
                     egui::pos2(
                         (header_rect.max.x - 34.0).max(header_rect.min.x),

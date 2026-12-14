@@ -292,7 +292,9 @@ struct FileEntry {
 struct MediaInfo {
     duration_seconds: Option<u64>,
     video_resolution: Option<(u32, u32)>,
-    bitrate_kbps: Option<u64>,
+    video_frame_rate: Option<f64>,
+    audio_bitrate_kbps: Option<u64>,
+    video_bitrate_kbps: Option<u64>,
 }
 
 enum BackgroundResult {
@@ -1994,8 +1996,26 @@ impl MyApp {
                                     &format!("{width} × {height}"),
                                 );
                             }
-                            if let Some(kbps) = media_info.bitrate_kbps {
-                                file_info_detail_row(ui, "Битрейт", &format!("{kbps} кбит/с"));
+                            if let Some(frame_rate) = media_info.video_frame_rate {
+                                file_info_detail_row(
+                                    ui,
+                                    "Частота кадров",
+                                    &format!("{frame_rate:.2} кадр/с"),
+                                );
+                            }
+                            if let Some(kbps) = media_info.audio_bitrate_kbps {
+                                file_info_detail_row(
+                                    ui,
+                                    "Битрейт аудио",
+                                    &format!("{kbps} кбит/с"),
+                                );
+                            }
+                            if let Some(kbps) = media_info.video_bitrate_kbps {
+                                file_info_detail_row(
+                                    ui,
+                                    "Битрейт видео",
+                                    &format!("{kbps} кбит/с"),
+                                );
                             }
                         }
                         file_info_detail_row(
@@ -6201,88 +6221,12 @@ fn is_media_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
-    value.and_then(|value| {
-        value
-            .as_u64()
-            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-    })
-}
-
-fn parse_json_u32(value: Option<&serde_json::Value>) -> Option<u32> {
-    parse_json_u64(value).and_then(|value| u32::try_from(value).ok())
-}
-
 fn platform_media_info(path: &Path) -> MediaInfo {
-    let native_info = platform_media_info_shell(path);
-    if native_info.duration_seconds.is_some()
-        || native_info.video_resolution.is_some()
-        || native_info.bitrate_kbps.is_some()
-    {
-        if native_info.duration_seconds.is_some()
-            && (native_info.video_resolution.is_some() || native_info.bitrate_kbps.is_some())
-        {
-            return native_info;
-        }
-    }
+    platform_media_info_shell(path)
+}
 
-    let output = Command::new("ffprobe")
-        .arg("-v")
-        .arg("error")
-        .arg("-show_entries")
-        .arg("format=duration,bit_rate:stream=codec_type,width,height,bit_rate")
-        .arg("-of")
-        .arg("json")
-        .arg(path)
-        .output();
-    let Ok(output) = output else {
-        return native_info;
-    };
-    if !output.status.success() {
-        return native_info;
-    }
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return native_info;
-    };
-
-    let format = json.get("format");
-    let duration_seconds = format
-        .and_then(|value| value.get("duration"))
-        .and_then(|value| value.as_str())
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map(|value| value.floor() as u64);
-
-    let mut video_resolution = None;
-    let mut stream_bitrate = None;
-    if let Some(streams) = json.get("streams").and_then(|value| value.as_array()) {
-        for stream in streams {
-            if video_resolution.is_none()
-                && stream.get("codec_type").and_then(|value| value.as_str()) == Some("video")
-            {
-                let width = parse_json_u32(stream.get("width"));
-                let height = parse_json_u32(stream.get("height"));
-                video_resolution = width
-                    .zip(height)
-                    .filter(|(width, height)| *width > 0 && *height > 0);
-            }
-            if stream_bitrate.is_none() {
-                stream_bitrate = parse_json_u64(stream.get("bit_rate"));
-            }
-        }
-    }
-
-    let bitrate_bps = format
-        .and_then(|value| value.get("bit_rate"))
-        .and_then(|value| parse_json_u64(Some(value)))
-        .or(stream_bitrate);
-    let bitrate_kbps = bitrate_bps.map(|bps| (bps + 500) / 1000);
-
-    MediaInfo {
-        duration_seconds: native_info.duration_seconds.or(duration_seconds),
-        video_resolution: native_info.video_resolution.or(video_resolution),
-        bitrate_kbps: native_info.bitrate_kbps.or(bitrate_kbps),
-    }
+fn video_frame_rate_from_property(value: u32) -> Option<f64> {
+    (value > 0).then(|| f64::from(value) / 1000.0)
 }
 
 #[cfg(windows)]
@@ -6295,7 +6239,7 @@ fn platform_media_info_shell(path: &Path) -> MediaInfo {
         Win32::{
             Storage::EnhancedStorage::{
                 PKEY_Audio_EncodingBitrate, PKEY_Media_Duration, PKEY_Video_EncodingBitrate,
-                PKEY_Video_FrameHeight, PKEY_Video_FrameWidth,
+                PKEY_Video_FrameHeight, PKEY_Video_FrameRate, PKEY_Video_FrameWidth,
             },
             System::Com::{CoInitializeEx, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED},
             UI::Shell::PropertiesSystem::{
@@ -6343,6 +6287,11 @@ fn platform_media_info_shell(path: &Path) -> MediaInfo {
             .GetValue(&PKEY_Video_FrameHeight)
             .ok()
             .and_then(|value| u32::try_from(&value).ok());
+        let frame_rate = store
+            .GetValue(&PKEY_Video_FrameRate)
+            .ok()
+            .and_then(|value| u32::try_from(&value).ok())
+            .and_then(video_frame_rate_from_property);
         let video_bitrate = store
             .GetValue(&PKEY_Video_EncodingBitrate)
             .ok()
@@ -6350,15 +6299,16 @@ fn platform_media_info_shell(path: &Path) -> MediaInfo {
         let audio_bitrate = store
             .GetValue(&PKEY_Audio_EncodingBitrate)
             .ok()
-            .and_then(|value| u32::try_from(&value).ok());
-        let bitrate_kbps = video_bitrate
-            .or(audio_bitrate)
-            .map(|bps| (u64::from(bps) + 500) / 1000);
+            .and_then(|value| u32::try_from(&value).ok())
+            .filter(|bps| *bps > 0);
+        let video_bitrate = video_bitrate.filter(|bps| *bps > 0);
 
         MediaInfo {
             duration_seconds: duration,
             video_resolution: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0),
-            bitrate_kbps,
+            video_frame_rate: frame_rate,
+            audio_bitrate_kbps: audio_bitrate.map(|bps| (u64::from(bps) + 500) / 1000),
+            video_bitrate_kbps: video_bitrate.map(|bps| (u64::from(bps) + 500) / 1000),
         }
     }
 }
@@ -7279,6 +7229,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_video_frame_rate_property_is_in_milli_frames_per_second() {
+        assert_eq!(video_frame_rate_from_property(60_000), Some(60.0));
+        assert_eq!(video_frame_rate_from_property(29_970), Some(29.97));
+        assert_eq!(video_frame_rate_from_property(0), None);
+    }
 
     #[test]
     fn dragged_tab_uses_a_transparent_native_cursor_bitmap() {

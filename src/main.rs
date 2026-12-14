@@ -1739,9 +1739,24 @@ impl MyApp {
                     );
                     up_button.clone().on_hover_text("На уровень выше");
                     egui::Popup::menu(&up_button).show(|menu_ui| {
-                        if menu_ui.button("Этот компьютер").clicked() {
-                            selected_target = Some(NavigationTarget::ThisComputer);
-                        }
+                        menu_ui.horizontal(|row| {
+                            let this_pc =
+                                PathBuf::from("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+                            if let Some(image) = load_shell_icon(&this_pc) {
+                                let texture = row.ctx().load_texture(
+                                    "this-pc-menu-icon",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                row.add_sized(
+                                    Vec2::splat(20.0),
+                                    egui::Image::new((texture.id(), Vec2::splat(16.0))),
+                                );
+                            }
+                            if row.button("Этот компьютер").clicked() {
+                                selected_target = Some(NavigationTarget::ThisComputer);
+                            }
+                        });
                         for (index, ancestor) in ancestor_paths(&path).into_iter().enumerate() {
                             menu_ui.horizontal(|row| {
                                 if let Some(image) = load_shell_icon(&ancestor) {

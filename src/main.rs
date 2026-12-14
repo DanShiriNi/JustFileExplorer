@@ -2,17 +2,22 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use device_query::{DeviceQuery, DeviceState};
 use eframe::egui::{self, Color32, Rect, Sense, Vec2};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 
 mod context_menu;
 
@@ -21,6 +26,23 @@ const WINDOW_BUTTON_WIDTH: f32 = 32.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
 const RESIZE_CORNER_SIZE: f32 = 2.0;
 const FILE_INFO_PANEL_WIDTH: f32 = 280.0;
+const TAB_BAR_HEIGHT: f32 = 38.0;
+const IPC_STALE_TIMEOUT_MS: u64 = 5_000;
+
+fn unique_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    time.rotate_left(19)
+        ^ (std::process::id() as u64).rotate_left(7)
+        ^ NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn contains_px(rect: [i32; 4], point: [i32; 2]) -> bool {
+    point[0] >= rect[0] && point[0] <= rect[2] && point[1] >= rect[1] && point[1] <= rect[3]
+}
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" {
@@ -141,7 +163,290 @@ impl DisplayMode {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct TabState {
+    id: u64,
+    folder: Option<PathBuf>,
+    navigation_history: Vec<Option<PathBuf>>,
+    #[serde(default)]
+    path_text: String,
+    #[serde(default)]
+    editing_path: bool,
+    #[serde(default)]
+    focus_path_input: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitOrientation {
+    Vertical,
+    Horizontal,
+}
+
+enum TabAction {
+    New(u64),
+    Close(u64),
+}
+
+enum PaneNode {
+    Leaf {
+        id: u64,
+        tabs: Vec<u64>,
+        selected_tab: Option<u64>,
+    },
+    Split {
+        id: u64,
+        orientation: SplitOrientation,
+        ratio: f32,
+        first: Box<PaneNode>,
+        second: Box<PaneNode>,
+    },
+}
+
+impl PaneNode {
+    fn leaf(id: u64, tab_id: u64) -> Self {
+        Self::Leaf {
+            id,
+            tabs: vec![tab_id],
+            selected_tab: Some(tab_id),
+        }
+    }
+
+    fn first_leaf_id(&self) -> Option<u64> {
+        match self {
+            Self::Leaf { id, .. } => Some(*id),
+            Self::Split { first, second, .. } => {
+                first.first_leaf_id().or_else(|| second.first_leaf_id())
+            }
+        }
+    }
+
+    fn tab_count_in_pane(&self, pane_id: u64) -> Option<usize> {
+        match self {
+            Self::Leaf { id, tabs, .. } if *id == pane_id => Some(tabs.len()),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .tab_count_in_pane(pane_id)
+                .or_else(|| second.tab_count_in_pane(pane_id)),
+        }
+    }
+
+    fn pane_for_tab(&self, tab_id: u64) -> Option<u64> {
+        match self {
+            Self::Leaf { id, tabs, .. } if tabs.contains(&tab_id) => Some(*id),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .pane_for_tab(tab_id)
+                .or_else(|| second.pane_for_tab(tab_id)),
+        }
+    }
+
+    fn remove_tab(&mut self, tab_id: u64) {
+        match self {
+            Self::Leaf {
+                tabs, selected_tab, ..
+            } => {
+                tabs.retain(|id| *id != tab_id);
+                if *selected_tab == Some(tab_id) {
+                    *selected_tab = tabs.first().copied();
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.remove_tab(tab_id);
+                second.remove_tab(tab_id);
+                match (first.is_empty(), second.is_empty()) {
+                    (true, true) => {}
+                    (true, false) => *self = (**second).take(),
+                    (false, true) => *self = (**first).take(),
+                    (false, false) => {}
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Leaf { tabs, .. } => tabs.is_empty(),
+            Self::Split { first, second, .. } => first.is_empty() && second.is_empty(),
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::replace(
+            self,
+            Self::Leaf {
+                id: 0,
+                tabs: Vec::new(),
+                selected_tab: None,
+            },
+        )
+    }
+
+    fn add_tab(&mut self, pane_id: u64, tab_id: u64) -> bool {
+        match self {
+            Self::Leaf {
+                id,
+                tabs,
+                selected_tab,
+            } if *id == pane_id => {
+                if !tabs.contains(&tab_id) {
+                    tabs.push(tab_id);
+                }
+                *selected_tab = Some(tab_id);
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.add_tab(pane_id, tab_id) || second.add_tab(pane_id, tab_id)
+            }
+        }
+    }
+
+    fn select_tab(&mut self, pane_id: u64, tab_id: u64) {
+        match self {
+            Self::Leaf {
+                id,
+                tabs,
+                selected_tab,
+            } => {
+                if *id == pane_id && tabs.contains(&tab_id) {
+                    *selected_tab = Some(tab_id);
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.select_tab(pane_id, tab_id);
+                second.select_tab(pane_id, tab_id);
+            }
+        }
+    }
+
+    fn split_with_tab(
+        &mut self,
+        target_pane: u64,
+        new_pane: u64,
+        tab_id: u64,
+        orientation: SplitOrientation,
+        before: bool,
+    ) -> bool {
+        match self {
+            Self::Leaf { id, .. } if *id == target_pane => {
+                let old = self.take();
+                let new_leaf = Self::leaf(new_pane, tab_id);
+                *self = if before {
+                    Self::Split {
+                        id: unique_id(),
+                        orientation,
+                        ratio: 0.5,
+                        first: Box::new(new_leaf),
+                        second: Box::new(old),
+                    }
+                } else {
+                    Self::Split {
+                        id: unique_id(),
+                        orientation,
+                        ratio: 0.5,
+                        first: Box::new(old),
+                        second: Box::new(new_leaf),
+                    }
+                };
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.split_with_tab(target_pane, new_pane, tab_id, orientation, before)
+                    || second.split_with_tab(target_pane, new_pane, tab_id, orientation, before)
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct IpcWindow {
+    id: u64,
+    rect: [i32; 4],
+    updated_at: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ActiveTabDrag {
+    source_window: u64,
+    source_pane: u64,
+    tab: TabState,
+    cursor: [i32; 2],
+    updated_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingTabTransfer {
+    target_window: u64,
+    tab: TabState,
+    cursor: [i32; 2],
+    created_at: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct IpcState {
+    windows: Vec<IpcWindow>,
+    active_drag: Option<ActiveTabDrag>,
+    pending: Vec<PendingTabTransfer>,
+}
+
+struct IpcBus {
+    file: File,
+}
+
+impl IpcBus {
+    fn new() -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(std::env::temp_dir().join("eframe_folder_tabs_ipc.json"))?;
+        Ok(Self { file })
+    }
+
+    fn with_state<R>(&mut self, f: impl FnOnce(&mut IpcState) -> R) -> std::io::Result<R> {
+        self.file.lock_exclusive()?;
+        let result = (|| {
+            self.file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            self.file.read_to_end(&mut bytes)?;
+            let mut state = if bytes.is_empty() {
+                IpcState::default()
+            } else {
+                serde_json::from_slice(&bytes).map_err(std::io::Error::other)?
+            };
+            let output = f(&mut state);
+            let bytes = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
+            self.file.set_len(0)?;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(&bytes)?;
+            self.file.flush()?;
+            Ok(output)
+        })();
+        let unlock_result = FileExt::unlock(&self.file);
+        match (result, unlock_result) {
+            (Ok(output), Ok(())) => Ok(output),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        }
+    }
+}
+
 struct MyApp {
+    tabs: Vec<TabState>,
+    pane_root: PaneNode,
+    active_tab_id: u64,
+    focused_pane_id: u64,
+    pane_rects: Vec<(u64, Rect)>,
+    pane_header_rects: Vec<(u64, Rect)>,
+    window_id: u64,
+    ipc: Option<IpcBus>,
+    ipc_error: Option<String>,
+    device_state: DeviceState,
+    local_tab_drag: Option<u64>,
+    active_tab_drag: bool,
+    pending_tab_actions: Vec<TabAction>,
+    calibrated_origin_px: [i32; 2],
     folder: Option<PathBuf>,
     navigation_history: Vec<Option<PathBuf>>,
     entries: Vec<FileEntry>,
@@ -252,7 +557,37 @@ impl MyApp {
             }
         });
 
+        let initial_tab_id = unique_id();
+        let initial_pane_id = unique_id();
+        let (ipc, ipc_error) = match IpcBus::new() {
+            Ok(ipc) => (Some(ipc), None),
+            Err(error) => (
+                None,
+                Some(format!("Перенос вкладок между окнами недоступен: {error}")),
+            ),
+        };
         let mut app = Self {
+            tabs: vec![TabState {
+                id: initial_tab_id,
+                folder: None,
+                navigation_history: Vec::new(),
+                path_text: String::new(),
+                editing_path: false,
+                focus_path_input: false,
+            }],
+            pane_root: PaneNode::leaf(initial_pane_id, initial_tab_id),
+            active_tab_id: initial_tab_id,
+            focused_pane_id: initial_pane_id,
+            pane_rects: Vec::new(),
+            pane_header_rects: Vec::new(),
+            window_id: unique_id(),
+            ipc,
+            ipc_error,
+            device_state: DeviceState::new(),
+            local_tab_drag: None,
+            active_tab_drag: false,
+            pending_tab_actions: Vec::new(),
+            calibrated_origin_px: [0, 0],
             folder: None,
             navigation_history: Vec::new(),
             entries: Vec::new(),
@@ -305,6 +640,161 @@ impl MyApp {
         };
         app.request_drive_refresh();
         app
+    }
+
+    fn sync_active_tab(&mut self) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == self.active_tab_id)
+        {
+            tab.folder = self.folder.clone();
+            tab.navigation_history = self.navigation_history.clone();
+            tab.path_text = self.path_text.clone();
+            tab.editing_path = self.editing_path;
+            tab.focus_path_input = self.focus_path_input;
+        }
+    }
+
+    fn activate_tab(&mut self, tab_id: u64) {
+        if self.active_tab_id == tab_id {
+            return;
+        }
+        self.sync_active_tab();
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id).cloned() else {
+            return;
+        };
+        self.active_tab_id = tab_id;
+        self.navigation_history = tab.navigation_history.clone();
+        if let Some(folder) = tab.folder.clone() {
+            self.open_folder_without_history(folder);
+        } else {
+            self.show_this_computer_without_history();
+        }
+        self.navigation_history = tab.navigation_history;
+        self.path_text = tab.path_text;
+        self.editing_path = tab.editing_path;
+        self.focus_path_input = tab.focus_path_input;
+        self.sync_active_tab();
+    }
+
+    fn add_tab(&mut self, pane_id: u64) {
+        self.sync_active_tab();
+        let source_tab = self
+            .selected_tab_in_pane(pane_id)
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id));
+        let folder = source_tab.and_then(|tab| tab.folder.clone());
+        let tab = TabState {
+            id: unique_id(),
+            path_text: folder
+                .as_ref()
+                .map_or_else(String::new, |path| path.display().to_string()),
+            folder,
+            navigation_history: Vec::new(),
+            editing_path: false,
+            focus_path_input: false,
+        };
+        let tab_id = tab.id;
+        self.tabs.push(tab);
+        self.pane_root.add_tab(pane_id, tab_id);
+        self.focused_pane_id = pane_id;
+        self.activate_tab(tab_id);
+    }
+
+    fn close_tab(&mut self, tab_id: u64) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.sync_active_tab();
+        let was_active = self.active_tab_id == tab_id;
+        let was_focused = self.pane_root.pane_for_tab(tab_id) == Some(self.focused_pane_id);
+        self.pane_root.remove_tab(tab_id);
+        self.tabs.retain(|tab| tab.id != tab_id);
+        if was_active || was_focused {
+            let next = self
+                .selected_tab_in_pane(self.focused_pane_id)
+                .or_else(|| {
+                    self.pane_root
+                        .first_leaf_id()
+                        .and_then(|pane| self.selected_tab_in_pane(pane))
+                })
+                .or_else(|| self.tabs.first().map(|tab| tab.id));
+            if let Some(next) = next {
+                self.focused_pane_id = self
+                    .pane_root
+                    .pane_for_tab(next)
+                    .unwrap_or(self.focused_pane_id);
+                self.activate_tab(next);
+            }
+        }
+    }
+
+    fn selected_tab_in_pane(&self, pane_id: u64) -> Option<u64> {
+        fn find(node: &PaneNode, pane_id: u64) -> Option<u64> {
+            match node {
+                PaneNode::Leaf {
+                    id, selected_tab, ..
+                } if *id == pane_id => *selected_tab,
+                PaneNode::Leaf { .. } => None,
+                PaneNode::Split { first, second, .. } => {
+                    find(first, pane_id).or_else(|| find(second, pane_id))
+                }
+            }
+        }
+        find(&self.pane_root, pane_id)
+    }
+
+    fn move_tab_to_pane(&mut self, tab_id: u64, target_pane: u64) {
+        if self.pane_root.pane_for_tab(tab_id) == Some(target_pane) {
+            self.pane_root.select_tab(target_pane, tab_id);
+            self.focused_pane_id = target_pane;
+            self.activate_tab(tab_id);
+            return;
+        }
+        self.sync_active_tab();
+        self.pane_root.remove_tab(tab_id);
+        self.pane_root.add_tab(target_pane, tab_id);
+        self.focused_pane_id = target_pane;
+        self.activate_tab(tab_id);
+    }
+
+    fn split_tab_into_pane(
+        &mut self,
+        tab_id: u64,
+        target_pane: u64,
+        target_rect: Rect,
+        drop_pos: egui::Pos2,
+    ) {
+        if self.pane_root.pane_for_tab(tab_id) == Some(target_pane)
+            && self.pane_root.tab_count_in_pane(target_pane) == Some(1)
+        {
+            return;
+        }
+        let vertical_distance =
+            (drop_pos.x - target_rect.center().x).abs() / target_rect.width().max(1.0);
+        let horizontal_distance =
+            (drop_pos.y - target_rect.center().y).abs() / target_rect.height().max(1.0);
+        let orientation = if vertical_distance >= horizontal_distance {
+            SplitOrientation::Vertical
+        } else {
+            SplitOrientation::Horizontal
+        };
+        let before = match orientation {
+            SplitOrientation::Vertical => drop_pos.x < target_rect.center().x,
+            SplitOrientation::Horizontal => drop_pos.y < target_rect.center().y,
+        };
+        self.sync_active_tab();
+        self.pane_root.remove_tab(tab_id);
+        let new_pane_id = unique_id();
+        if self
+            .pane_root
+            .split_with_tab(target_pane, new_pane_id, tab_id, orientation, before)
+        {
+            self.focused_pane_id = new_pane_id;
+            self.activate_tab(tab_id);
+        } else if let Some(pane_id) = self.pane_root.first_leaf_id() {
+            self.pane_root.add_tab(pane_id, tab_id);
+        }
     }
 
     fn request_drive_refresh(&mut self) {
@@ -457,6 +947,7 @@ impl MyApp {
         self.rename_focus_pending = false;
         self.error = None;
         self.scan_warnings = warnings;
+        self.sync_active_tab();
     }
 
     fn show_sidebar(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
@@ -478,6 +969,9 @@ impl MyApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(error) = &self.error {
+                            ui.colored_label(Color32::LIGHT_RED, error);
+                        }
+                        if let Some(error) = &self.ipc_error {
                             ui.colored_label(Color32::LIGHT_RED, error);
                         }
 
@@ -908,6 +1402,7 @@ impl MyApp {
         self.icon_cache.clear();
         self.error = None;
         self.scan_warnings.clear();
+        self.sync_active_tab();
     }
 
     fn navigate_to(&mut self, target: NavigationTarget) {
@@ -3148,6 +3643,7 @@ impl eframe::App for MyApp {
         self.file_info_visible = self.file_info_visible_shared.load(Ordering::Relaxed);
         self.convert_size_units = self.convert_size_units_shared.load(Ordering::Relaxed);
         self.poll_background_results(&ctx);
+        self.process_tab_transfers(&ctx);
         self.show_settings_window(&ctx);
         self.handle_file_navigation_keys(ui);
         let (egui_copy, egui_cut, egui_paste) = ui.input(|input| {
@@ -3350,74 +3846,31 @@ impl eframe::App for MyApp {
                     sidebar_rect.top()..=sidebar_rect.bottom(),
                     egui::Stroke::new(1.0, Color32::from_rgb(50, 50, 50)),
                 );
-                let path_bar_height = 42.0;
-                let path_bar_rect = Rect::from_min_max(
-                    content_min,
-                    egui::pos2(content_rect.max.x, content_min.y + path_bar_height),
+                self.pane_rects.clear();
+                self.pane_header_rects.clear();
+                let mut panes = std::mem::replace(
+                    &mut self.pane_root,
+                    PaneNode::leaf(unique_id(), self.active_tab_id),
                 );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(path_bar_rect), |ui| {
-                    self.show_path_bar(ui, path_bar_rect);
-                });
-                let folder_rect = Rect::from_min_max(
-                    egui::pos2(content_min.x, path_bar_rect.max.y),
-                    content_rect.max,
-                );
-                let left_margin = if self.folder.is_some() { 16.0 } else { 0.0 };
-                let margin_response = (left_margin > 0.0).then(|| {
-                    ui.interact(
-                        Rect::from_min_max(
-                            folder_rect.min,
-                            folder_rect.min + Vec2::new(left_margin, folder_rect.height()),
-                        ),
-                        ui.make_persistent_id("folder_page_left_margin"),
-                        Sense::click(),
-                    )
-                });
-                let folder_content_rect = Rect::from_min_max(
-                    folder_rect.min + Vec2::new(left_margin, 0.0),
-                    folder_rect.max,
-                );
-                let (folder_content_rect, file_info_rect) = if self.file_info_visible {
-                    let panel_width = FILE_INFO_PANEL_WIDTH.min(
-                        (folder_content_rect.width() * 0.45)
-                            .max(220.0)
-                            .min(folder_content_rect.width()),
-                    );
-                    let split_x = folder_content_rect.max.x - panel_width;
-                    (
-                        Rect::from_min_max(
-                            folder_content_rect.min,
-                            egui::pos2(split_x - 1.0, folder_content_rect.max.y),
-                        ),
-                        Rect::from_min_max(
-                            egui::pos2(split_x, folder_content_rect.min.y),
-                            folder_content_rect.max,
-                        ),
-                    )
-                } else {
-                    (
-                        folder_content_rect,
-                        Rect::from_min_size(folder_content_rect.min, Vec2::ZERO),
-                    )
-                };
-                ui.scope_builder(egui::UiBuilder::new().max_rect(folder_content_rect), |ui| {
-                    self.show_folder_page(ui)
-                });
-                if self.file_info_visible {
-                    ui.painter().vline(
-                        file_info_rect.left(),
-                        file_info_rect.top()..=file_info_rect.bottom(),
-                        egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)),
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(file_info_rect), |ui| {
-                        self.show_file_info_panel(ui);
-                    });
+                self.render_pane_tree(ui, &mut panes, content_rect);
+                self.pane_root = panes;
+                if let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) {
+                    if let Some((pane_id, _)) = self
+                        .pane_rects
+                        .iter()
+                        .find(|(_, rect)| rect.contains(pointer))
+                    {
+                        self.focused_pane_id = *pane_id;
+                    }
                 }
-                if margin_response.is_some_and(|response| response.secondary_clicked()) {
-                    let background = self.folder.clone().unwrap_or_else(|| {
-                        PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
-                    });
-                    self.show_folder_background_context_menu(background);
+                if let Some(tab_id) = self.selected_tab_in_pane(self.focused_pane_id) {
+                    self.activate_tab(tab_id);
+                }
+                for action in std::mem::take(&mut self.pending_tab_actions) {
+                    match action {
+                        TabAction::New(pane_id) => self.add_tab(pane_id),
+                        TabAction::Close(tab_id) => self.close_tab(tab_id),
+                    }
                 }
                 if let Some(path) = sidebar_target {
                     let shell_path = path.to_string_lossy();
@@ -3434,10 +3887,579 @@ impl eframe::App for MyApp {
             });
 
         self.show_resize_handles(ui);
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 }
 
 impl MyApp {
+    fn tab_title(tab: &TabState) -> String {
+        tab.folder
+            .as_ref()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| path.display().to_string())
+            })
+            .unwrap_or_else(|| "Этот компьютер".to_owned())
+    }
+
+    fn render_pane_tree(&mut self, ui: &mut egui::Ui, node: &mut PaneNode, rect: Rect) {
+        match node {
+            PaneNode::Split {
+                id: split_id,
+                orientation,
+                ratio,
+                first,
+                second,
+            } => match orientation {
+                SplitOrientation::Vertical => {
+                    let divider_x = rect.min.x + rect.width() * *ratio;
+                    let divider = Rect::from_min_max(
+                        egui::pos2(divider_x - 3.0, rect.min.y),
+                        egui::pos2(divider_x + 3.0, rect.max.y),
+                    );
+                    let response = ui.interact(
+                        divider,
+                        ui.make_persistent_id(("pane_divider", *split_id)),
+                        Sense::drag(),
+                    );
+                    if response.hovered() || response.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if let Some(pointer) = response
+                        .interact_pointer_pos()
+                        .filter(|_| response.dragged())
+                    {
+                        *ratio =
+                            ((pointer.x - rect.min.x) / rect.width().max(1.0)).clamp(0.15, 0.85);
+                    }
+                    ui.painter().vline(
+                        divider_x,
+                        rect.top()..=rect.bottom(),
+                        egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)),
+                    );
+                    self.render_pane_tree(
+                        ui,
+                        first,
+                        Rect::from_min_max(rect.min, egui::pos2(divider_x - 3.0, rect.max.y)),
+                    );
+                    self.render_pane_tree(
+                        ui,
+                        second,
+                        Rect::from_min_max(egui::pos2(divider_x + 3.0, rect.min.y), rect.max),
+                    );
+                }
+                SplitOrientation::Horizontal => {
+                    let divider_y = rect.min.y + rect.height() * *ratio;
+                    let divider = Rect::from_min_max(
+                        egui::pos2(rect.min.x, divider_y - 3.0),
+                        egui::pos2(rect.max.x, divider_y + 3.0),
+                    );
+                    let response = ui.interact(
+                        divider,
+                        ui.make_persistent_id(("pane_divider", *split_id)),
+                        Sense::drag(),
+                    );
+                    if response.hovered() || response.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if let Some(pointer) = response
+                        .interact_pointer_pos()
+                        .filter(|_| response.dragged())
+                    {
+                        *ratio =
+                            ((pointer.y - rect.min.y) / rect.height().max(1.0)).clamp(0.15, 0.85);
+                    }
+                    ui.painter().hline(
+                        rect.left()..=rect.right(),
+                        divider_y,
+                        egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)),
+                    );
+                    self.render_pane_tree(
+                        ui,
+                        first,
+                        Rect::from_min_max(rect.min, egui::pos2(rect.max.x, divider_y - 3.0)),
+                    );
+                    self.render_pane_tree(
+                        ui,
+                        second,
+                        Rect::from_min_max(egui::pos2(rect.min.x, divider_y + 3.0), rect.max),
+                    );
+                }
+            },
+            PaneNode::Leaf {
+                id,
+                tabs,
+                selected_tab,
+            } => {
+                self.pane_rects.push((*id, rect));
+                let selected = selected_tab
+                    .filter(|tab_id| tabs.contains(tab_id))
+                    .or_else(|| tabs.first().copied());
+                if let Some(tab_id) = selected {
+                    *selected_tab = Some(tab_id);
+                    self.activate_tab(tab_id);
+                }
+                self.refresh_folder_icon(ui.ctx());
+                let header_height = TAB_BAR_HEIGHT.min(rect.height());
+                let header_rect = Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.max.x, rect.min.y + header_height),
+                );
+                self.pane_header_rects.push((*id, header_rect));
+                ui.painter()
+                    .rect_filled(header_rect, 0.0, Color32::from_rgb(25, 25, 25));
+                let tab_ids = tabs.clone();
+                let usable_width = (header_rect.width() - 42.0).max(0.0);
+                let tab_width = if tab_ids.is_empty() {
+                    0.0
+                } else {
+                    ((usable_width - tab_ids.len() as f32 * 3.0) / tab_ids.len() as f32)
+                        .clamp(20.0, 190.0)
+                };
+                let mut x = header_rect.min.x + 5.0;
+                for tab_id in tab_ids {
+                    let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+                        continue;
+                    };
+                    let width = tab_width;
+                    if width < 24.0 {
+                        break;
+                    }
+                    let show_close = width >= 58.0;
+                    let close_rect = if show_close {
+                        Rect::from_min_max(
+                            egui::pos2(x + width - 25.0, header_rect.min.y + 4.0),
+                            egui::pos2(x + width - 3.0, header_rect.max.y - 4.0),
+                        )
+                    } else {
+                        Rect::from_min_size(header_rect.min, Vec2::ZERO)
+                    };
+                    let title_rect = Rect::from_min_max(
+                        egui::pos2(x, header_rect.min.y + 2.0),
+                        egui::pos2(
+                            if show_close {
+                                close_rect.min.x
+                            } else {
+                                x + width
+                            },
+                            header_rect.max.y - 2.0,
+                        ),
+                    );
+                    let is_selected = Some(tab_id) == *selected_tab;
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(x, header_rect.min.y + 3.0),
+                            egui::pos2(x + width, header_rect.max.y),
+                        ),
+                        egui::CornerRadius::same(5),
+                        if is_selected {
+                            Color32::from_rgb(48, 48, 48)
+                        } else {
+                            Color32::from_rgb(32, 32, 32)
+                        },
+                    );
+                    let tab_response = ui.interact(
+                        title_rect,
+                        ui.make_persistent_id(("folder_tab", tab_id)),
+                        Sense::click_and_drag(),
+                    );
+                    ui.painter().text(
+                        title_rect.shrink2(Vec2::new(5.0, 0.0)).left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        Self::tab_title(tab),
+                        egui::FontId::proportional(13.0),
+                        Color32::from_rgb(225, 225, 225),
+                    );
+                    tab_response
+                        .clone()
+                        .on_hover_text(tab.folder.as_ref().map_or_else(
+                            || "Этот компьютер".to_owned(),
+                            |path| path.display().to_string(),
+                        ));
+                    if tab_response.clicked() {
+                        *selected_tab = Some(tab_id);
+                        self.focused_pane_id = *id;
+                        self.activate_tab(tab_id);
+                    }
+                    if tab_response.drag_started() {
+                        self.local_tab_drag = Some(tab_id);
+                    }
+                    if show_close {
+                        let close_response = ui.interact(
+                            close_rect,
+                            ui.make_persistent_id(("close_folder_tab", tab_id)),
+                            Sense::click(),
+                        );
+                        ui.painter().text(
+                            close_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "×",
+                            egui::FontId::proportional(16.0),
+                            if close_response.hovered() {
+                                Color32::WHITE
+                            } else {
+                                Color32::GRAY
+                            },
+                        );
+                        if close_response.clicked() {
+                            self.pending_tab_actions.push(TabAction::Close(tab_id));
+                        }
+                    }
+                    x += width + 3.0;
+                }
+                let add_rect = Rect::from_min_max(
+                    egui::pos2(
+                        (header_rect.max.x - 34.0).max(header_rect.min.x),
+                        header_rect.min.y + 3.0,
+                    ),
+                    egui::pos2(header_rect.max.x - 4.0, header_rect.max.y - 3.0),
+                );
+                let add_response = ui.interact(
+                    add_rect,
+                    ui.make_persistent_id(("new_folder_tab", *id)),
+                    Sense::click(),
+                );
+                ui.painter().text(
+                    add_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "+",
+                    egui::FontId::proportional(18.0),
+                    Color32::LIGHT_GRAY,
+                );
+                if add_response.clicked() {
+                    self.focused_pane_id = *id;
+                    self.pending_tab_actions.push(TabAction::New(*id));
+                }
+
+                let path_bar_height = 42.0_f32.min((rect.height() - header_height).max(0.0));
+                let path_bar_rect = Rect::from_min_max(
+                    egui::pos2(rect.min.x, header_rect.max.y),
+                    egui::pos2(rect.max.x, header_rect.max.y + path_bar_height),
+                );
+                ui.push_id(("folder_pane", *id), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(path_bar_rect), |ui| {
+                        self.show_path_bar(ui, path_bar_rect);
+                    });
+                    let folder_rect =
+                        Rect::from_min_max(egui::pos2(rect.min.x, path_bar_rect.max.y), rect.max);
+                    let left_margin = if self.folder.is_some() { 16.0 } else { 0.0 };
+                    let margin_response = (left_margin > 0.0).then(|| {
+                        ui.interact(
+                            Rect::from_min_max(
+                                folder_rect.min,
+                                folder_rect.min + Vec2::new(left_margin, folder_rect.height()),
+                            ),
+                            ui.make_persistent_id("folder_page_left_margin"),
+                            Sense::click(),
+                        )
+                    });
+                    let folder_content_rect = Rect::from_min_max(
+                        folder_rect.min + Vec2::new(left_margin, 0.0),
+                        folder_rect.max,
+                    );
+                    let (page_rect, file_info_rect) = if self.file_info_visible {
+                        let panel_width = FILE_INFO_PANEL_WIDTH.min(
+                            (folder_content_rect.width() * 0.45)
+                                .max(220.0)
+                                .min(folder_content_rect.width()),
+                        );
+                        let split_x = folder_content_rect.max.x - panel_width;
+                        (
+                            Rect::from_min_max(
+                                folder_content_rect.min,
+                                egui::pos2(split_x - 1.0, folder_content_rect.max.y),
+                            ),
+                            Rect::from_min_max(
+                                egui::pos2(split_x, folder_content_rect.min.y),
+                                folder_content_rect.max,
+                            ),
+                        )
+                    } else {
+                        (
+                            folder_content_rect,
+                            Rect::from_min_size(folder_content_rect.min, Vec2::ZERO),
+                        )
+                    };
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(page_rect), |ui| {
+                        self.show_folder_page(ui);
+                    });
+                    if self.file_info_visible {
+                        ui.painter().vline(
+                            file_info_rect.left(),
+                            file_info_rect.top()..=file_info_rect.bottom(),
+                            egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(file_info_rect), |ui| {
+                            self.show_file_info_panel(ui);
+                        });
+                    }
+                    if margin_response.is_some_and(|response| response.secondary_clicked()) {
+                        let background = self.folder.clone().unwrap_or_else(|| {
+                            PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+                        });
+                        self.show_folder_background_context_menu(background);
+                    }
+                });
+                self.sync_active_tab();
+                if self.active_tab_drag {
+                    if let Some(pointer) = ui.ctx().input(|input| input.pointer.latest_pos()) {
+                        if rect.contains(pointer) {
+                            let over_header = header_rect.contains(pointer);
+                            ui.painter().rect(
+                                if over_header { header_rect } else { rect },
+                                egui::CornerRadius::same(3),
+                                Color32::from_rgba_unmultiplied(59, 130, 246, 30),
+                                egui::Stroke::new(2.0, Color32::from_rgb(96, 165, 250)),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                if over_header {
+                                    header_rect.center()
+                                } else {
+                                    rect.center()
+                                },
+                                egui::Align2::CENTER_CENTER,
+                                if over_header {
+                                    "Переместить вкладку сюда"
+                                } else {
+                                    "Разделить экран"
+                                },
+                                egui::FontId::proportional(15.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_tab_transfers(&mut self, ctx: &egui::Context) {
+        let Some(ipc) = &mut self.ipc else {
+            return;
+        };
+        let mouse = self.device_state.get_mouse();
+        let cursor = [mouse.coords.0, mouse.coords.1];
+        let mouse_down = mouse.button_pressed.iter().any(|pressed| *pressed);
+        let ppp = ctx.pixels_per_point();
+        let inner = ctx.input(|input| input.viewport().inner_rect);
+        let size = inner.map_or(Vec2::ZERO, |rect| rect.size());
+        if let Some(local_pos) = ctx
+            .input(|input| input.pointer.latest_pos())
+            .filter(|pos| ctx.viewport_rect().contains(*pos))
+        {
+            self.calibrated_origin_px = [
+                cursor[0] - (local_pos.x * ppp).round() as i32,
+                cursor[1] - (local_pos.y * ppp).round() as i32,
+            ];
+        }
+        let window_rect = [
+            self.calibrated_origin_px[0],
+            self.calibrated_origin_px[1],
+            self.calibrated_origin_px[0] + (size.x * ppp).round() as i32,
+            self.calibrated_origin_px[1] + (size.y * ppp).round() as i32,
+        ];
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let my_id = self.window_id;
+        let local_drag = self.local_tab_drag;
+        let local_tab =
+            local_drag.and_then(|id| self.tabs.iter().find(|tab| tab.id == id).cloned());
+        let source_pane = local_drag.and_then(|id| self.pane_root.pane_for_tab(id));
+        let mut delivered = Vec::new();
+        let mut remove_local = None;
+        let mut local_drop = None;
+        let mut drag_is_active = false;
+        let state_result =
+            ipc.with_state(|state| {
+                state
+                    .windows
+                    .retain(|window| now.saturating_sub(window.updated_at) < IPC_STALE_TIMEOUT_MS);
+                if let Some(window) = state.windows.iter_mut().find(|window| window.id == my_id) {
+                    window.rect = window_rect;
+                    window.updated_at = now;
+                } else {
+                    state.windows.push(IpcWindow {
+                        id: my_id,
+                        rect: window_rect,
+                        updated_at: now,
+                    });
+                }
+                state
+                    .pending
+                    .retain(|transfer| now.saturating_sub(transfer.created_at) < 30_000);
+                let mut index = 0;
+                while index < state.pending.len() {
+                    if state.pending[index].target_window == my_id {
+                        delivered.push(state.pending.remove(index));
+                    } else {
+                        index += 1;
+                    }
+                }
+
+                if let (Some(tab), Some(pane_id)) = (local_tab.clone(), source_pane) {
+                    if state
+                        .active_drag
+                        .as_ref()
+                        .is_none_or(|drag| drag.source_window == my_id)
+                    {
+                        if mouse_down {
+                            state.active_drag = Some(ActiveTabDrag {
+                                source_window: my_id,
+                                source_pane: pane_id,
+                                tab,
+                                cursor,
+                                updated_at: now,
+                            });
+                        }
+                    }
+                }
+                if let Some(drag) = state.active_drag.clone() {
+                    if drag.source_window == my_id {
+                        if mouse_down {
+                            if let Some(active) = &mut state.active_drag {
+                                active.cursor = cursor;
+                                active.updated_at = now;
+                            }
+                        } else {
+                            state.active_drag = None;
+                            if let Some(target) = state.windows.iter().find(|window| {
+                                window.id != my_id && contains_px(window.rect, cursor)
+                            }) {
+                                state.pending.push(PendingTabTransfer {
+                                    target_window: target.id,
+                                    tab: drag.tab.clone(),
+                                    cursor,
+                                    created_at: now,
+                                });
+                                remove_local = Some(drag.tab.id);
+                            } else if contains_px(window_rect, cursor) {
+                                let local = egui::pos2(
+                                    (cursor[0] - window_rect[0]) as f32 / ppp,
+                                    (cursor[1] - window_rect[1]) as f32 / ppp,
+                                );
+                                local_drop = Some((drag.tab.id, local));
+                            }
+                        }
+                    } else if now.saturating_sub(drag.updated_at) > IPC_STALE_TIMEOUT_MS {
+                        state.active_drag = None;
+                    }
+                }
+                drag_is_active = state.active_drag.is_some();
+            });
+        if let Err(error) = state_result {
+            self.ipc_error = Some(format!("Ошибка IPC вкладок: {error}"));
+            return;
+        }
+        self.ipc_error = None;
+        if !mouse_down {
+            self.local_tab_drag = None;
+        }
+        self.active_tab_drag = drag_is_active;
+
+        if let Some(tab_id) = remove_local {
+            self.remove_transferred_tab(tab_id);
+        }
+        if let Some((tab_id, local_pos)) = local_drop {
+            if let Some(pane_id) = self
+                .pane_header_rects
+                .iter()
+                .find(|(_, rect)| rect.contains(local_pos))
+                .map(|(pane_id, _)| *pane_id)
+            {
+                self.move_tab_to_pane(tab_id, pane_id);
+            } else if let Some((pane_id, rect)) = self
+                .pane_rects
+                .iter()
+                .find(|(_, rect)| rect.contains(local_pos))
+                .copied()
+            {
+                self.split_tab_into_pane(tab_id, pane_id, rect, local_pos);
+            }
+        }
+        for transfer in delivered {
+            if self.tabs.iter().any(|tab| tab.id == transfer.tab.id) {
+                continue;
+            }
+            let local = egui::pos2(
+                (transfer.cursor[0] - window_rect[0]) as f32 / ppp,
+                (transfer.cursor[1] - window_rect[1]) as f32 / ppp,
+            );
+            let target = self
+                .pane_header_rects
+                .iter()
+                .find(|(_, rect)| rect.contains(local))
+                .map(|(pane_id, _)| (*pane_id, true))
+                .or_else(|| {
+                    self.pane_rects
+                        .iter()
+                        .find(|(_, rect)| rect.contains(local))
+                        .map(|(pane_id, _)| (*pane_id, false))
+                })
+                .or_else(|| {
+                    self.pane_root
+                        .first_leaf_id()
+                        .map(|pane_id| (pane_id, true))
+                });
+            if let Some((pane_id, on_header)) = target {
+                let tab_id = transfer.tab.id;
+                self.tabs.push(transfer.tab);
+                if on_header {
+                    self.pane_root.add_tab(pane_id, tab_id);
+                    self.focused_pane_id = pane_id;
+                    self.activate_tab(tab_id);
+                } else if let Some(rect) = self
+                    .pane_rects
+                    .iter()
+                    .find(|(id, _)| *id == pane_id)
+                    .map(|(_, rect)| *rect)
+                {
+                    self.split_tab_into_pane(tab_id, pane_id, rect, local);
+                }
+            }
+        }
+    }
+
+    fn remove_transferred_tab(&mut self, tab_id: u64) {
+        self.sync_active_tab();
+        let was_active = self.active_tab_id == tab_id;
+        let was_focused = self.pane_root.pane_for_tab(tab_id) == Some(self.focused_pane_id);
+        self.pane_root.remove_tab(tab_id);
+        self.tabs.retain(|tab| tab.id != tab_id);
+        if self.tabs.is_empty() {
+            let replacement = TabState {
+                id: unique_id(),
+                folder: None,
+                navigation_history: Vec::new(),
+                path_text: String::new(),
+                editing_path: false,
+                focus_path_input: false,
+            };
+            self.active_tab_id = replacement.id;
+            self.tabs.push(replacement);
+            self.pane_root = PaneNode::leaf(unique_id(), self.active_tab_id);
+            self.show_this_computer_without_history();
+        } else if was_active || was_focused {
+            let next = self
+                .selected_tab_in_pane(self.focused_pane_id)
+                .or_else(|| {
+                    self.pane_root
+                        .first_leaf_id()
+                        .and_then(|pane| self.selected_tab_in_pane(pane))
+                })
+                .unwrap_or(self.tabs[0].id);
+            self.focused_pane_id = self
+                .pane_root
+                .pane_for_tab(next)
+                .unwrap_or(self.focused_pane_id);
+            self.activate_tab(next);
+        }
+    }
+
     fn show_resize_handles(&self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let border_x = RESIZE_BORDER_WIDTH.min(rect.width());
@@ -5373,6 +6395,46 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splitting_a_tab_keeps_it_in_its_new_pane() {
+        let mut panes = PaneNode::leaf(1, 10);
+        assert!(panes.add_tab(1, 11));
+        panes.remove_tab(10);
+        assert!(panes.split_with_tab(1, 2, 10, SplitOrientation::Vertical, false));
+
+        assert_eq!(panes.pane_for_tab(10), Some(2));
+        assert_eq!(panes.pane_for_tab(11), Some(1));
+    }
+
+    #[test]
+    fn removing_the_last_tab_from_a_pane_collapses_the_split() {
+        let mut panes = PaneNode::leaf(1, 10);
+        assert!(panes.split_with_tab(1, 2, 11, SplitOrientation::Horizontal, false));
+
+        panes.remove_tab(10);
+
+        assert_eq!(panes.first_leaf_id(), Some(2));
+        assert_eq!(panes.pane_for_tab(11), Some(2));
+    }
+
+    #[test]
+    fn folder_tabs_can_be_serialized_for_cross_window_transfer() {
+        let tab = TabState {
+            id: 7,
+            folder: Some(PathBuf::from(r"C:\Users\alice\Pictures")),
+            navigation_history: vec![None, Some(PathBuf::from(r"C:\Users\alice"))],
+            path_text: r"C:\Users\alice\Pictures".to_owned(),
+            editing_path: false,
+            focus_path_input: false,
+        };
+        let restored: TabState =
+            serde_json::from_slice(&serde_json::to_vec(&tab).unwrap()).unwrap();
+
+        assert_eq!(restored.id, tab.id);
+        assert_eq!(restored.folder, tab.folder);
+        assert_eq!(restored.navigation_history, tab.navigation_history);
+    }
 
     #[test]
     fn shortcut_display_name_hides_lnk_extension() {

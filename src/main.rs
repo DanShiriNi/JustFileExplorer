@@ -3235,6 +3235,8 @@ fn draw_item_icon(
         .or_insert_with(|| {
             let image = if is_windows_shortcut(path) {
                 load_windows_shortcut_icon(path).or_else(|| load_shell_icon(path))
+            } else if is_dir {
+                load_custom_folder_icon(path).or_else(|| load_shell_icon(path))
             } else if preview {
                 load_shell_thumbnail(path).or_else(|| load_shell_icon(path))
             } else {
@@ -3630,13 +3632,15 @@ fn paint_sidebar_icon(
 ) {
     let cache_path = path.to_path_buf();
     let texture = cache.entry((cache_path.clone(), false)).or_insert_with(|| {
-        load_shell_icon(path).map(|image| {
-            ui.ctx().load_texture(
-                format!("sidebar-icon-{}", cache_path.display()),
-                image,
-                egui::TextureOptions::LINEAR,
-            )
-        })
+        load_custom_folder_icon(path)
+            .or_else(|| load_shell_icon(path))
+            .map(|image| {
+                ui.ctx().load_texture(
+                    format!("sidebar-icon-{}", cache_path.display()),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
     });
     let icon_rect = Rect::from_center_size(
         egui::pos2(row_rect.left() + 34.0, row_rect.center().y),
@@ -4320,20 +4324,129 @@ fn load_shell_icon(path: &Path) -> Option<egui::ColorImage> {
 }
 
 #[cfg(windows)]
+fn load_custom_folder_icon(path: &Path) -> Option<egui::ColorImage> {
+    use std::{fs, os::windows::ffi::OsStrExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_LOADFROMFILE},
+    };
+
+    let desktop_ini = fs::read(path.join("desktop.ini")).ok()?;
+    let contents = if let Some(utf16) = desktop_ini.strip_prefix(&[0xff, 0xfe]) {
+        String::from_utf16_lossy(
+            &utf16
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        String::from_utf8_lossy(&desktop_ini).into_owned()
+    };
+    let icon_path = folder_icon_path_from_ini(path, &contents)?;
+    if !icon_path.is_file() {
+        return None;
+    }
+    let wide_path = icon_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+
+    unsafe {
+        let icon = LoadImageW(
+            None,
+            PCWSTR(wide_path.as_ptr()),
+            IMAGE_ICON,
+            64,
+            64,
+            LR_LOADFROMFILE,
+        )
+        .ok()?;
+        hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(icon.0))
+    }
+}
+
+#[cfg(not(windows))]
+fn load_custom_folder_icon(_path: &Path) -> Option<egui::ColorImage> {
+    None
+}
+
+fn folder_icon_path_from_ini(directory: &Path, contents: &str) -> Option<PathBuf> {
+    let mut in_shell_class_info = false;
+    for line in contents.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.starts_with('[') && line.ends_with(']') {
+            in_shell_class_info = line[1..line.len() - 1].eq_ignore_ascii_case(".ShellClassInfo");
+            continue;
+        }
+        if !in_shell_class_info {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("IconResource")
+            && !key.trim().eq_ignore_ascii_case("IconFile")
+        {
+            continue;
+        }
+        let value = value.trim().trim_matches('"');
+        let icon_path = value
+            .rsplit_once(',')
+            .filter(|(_, index)| index.trim().parse::<i32>().is_ok())
+            .map_or(value, |(path, _)| path.trim().trim_matches('"'));
+        let icon_path = PathBuf::from(icon_path);
+        let icon_path = if icon_path.is_absolute() {
+            icon_path
+        } else {
+            directory.join(icon_path)
+        };
+        return Some(icon_path);
+    }
+    None
+}
+
+#[cfg(windows)]
 fn load_windows_shortcut_icon(path: &Path) -> Option<egui::ColorImage> {
     use std::{mem::size_of, os::windows::ffi::OsStrExt};
     use windows::{
         core::PCWSTR,
         Win32::{
-            Graphics::Gdi::{DeleteObject, HBITMAP},
             Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
-            UI::{
-                Shell::{
-                    SHGetFileInfoW, SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON,
-                },
-                WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
+            UI::Shell::{
+                SHGetFileInfoW, SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON,
             },
         },
+    };
+
+    let wide_path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        let mut shell_info = SHFILEINFOW::default();
+        let result = SHGetFileInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shell_info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_ADDOVERLAYS,
+        );
+        if result == 0 || shell_info.hIcon.is_invalid() {
+            return None;
+        }
+        hicon_to_image(shell_info.hIcon)
+    }
+}
+
+#[cfg(windows)]
+fn hicon_to_image(
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<egui::ColorImage> {
+    use windows::Win32::{
+        Graphics::Gdi::{DeleteObject, HBITMAP},
+        UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
     };
 
     struct ShellIcon(HICON);
@@ -4354,33 +4467,15 @@ fn load_windows_shortcut_icon(path: &Path) -> Option<egui::ColorImage> {
         }
     }
 
-    let wide_path = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    unsafe {
-        let mut shell_info = SHFILEINFOW::default();
-        let result = SHGetFileInfoW(
-            PCWSTR(wide_path.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut shell_info),
-            size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_ADDOVERLAYS,
-        );
-        if result == 0 || shell_info.hIcon.is_invalid() {
-            return None;
-        }
-        let icon = ShellIcon(shell_info.hIcon);
-        let mut icon_info = ICONINFO::default();
-        GetIconInfo(icon.0, &mut icon_info).ok()?;
-        if icon_info.hbmColor.is_invalid() {
-            return None;
-        }
-        let color_bitmap = Bitmap(icon_info.hbmColor);
-        let _mask_bitmap = (!icon_info.hbmMask.is_invalid()).then(|| Bitmap(icon_info.hbmMask));
-        color_bitmap_to_image(color_bitmap.0)
+    let icon = ShellIcon(icon);
+    let mut icon_info = ICONINFO::default();
+    unsafe { GetIconInfo(icon.0, &mut icon_info).ok()? };
+    if icon_info.hbmColor.is_invalid() {
+        return None;
     }
+    let color_bitmap = Bitmap(icon_info.hbmColor);
+    let _mask_bitmap = (!icon_info.hbmMask.is_invalid()).then(|| Bitmap(icon_info.hbmMask));
+    color_bitmap_to_image(color_bitmap.0)
 }
 
 #[cfg(not(windows))]
@@ -4960,5 +5055,16 @@ mod tests {
             fit_icon_size(Vec2::new(128.0, 256.0), 48.0),
             Vec2::new(24.0, 48.0)
         );
+    }
+
+    #[test]
+    fn reads_custom_folder_icon_resource_from_shell_class_info() {
+        let directory = Path::new("folder");
+        let icon_path = folder_icon_path_from_ini(
+            directory,
+            "[.ShellClassInfo]\nIconResource=icons/custom.ico,0\n",
+        );
+
+        assert_eq!(icon_path, Some(PathBuf::from("folder/icons/custom.ico")));
     }
 }

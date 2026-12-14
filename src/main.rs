@@ -987,7 +987,7 @@ impl MyApp {
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 4.0))),
                         |ui| {
-                            ui.horizontal_centered(|ui| {
+                            ui.horizontal(|ui| {
                                 draw_item_icon(
                                     ui,
                                     &ctx,
@@ -1005,6 +1005,7 @@ impl MyApp {
                                         rename_target.as_ref(),
                                         &mut self.rename_name,
                                         &mut self.rename_focus_pending,
+                                        egui::Align::Min,
                                         [ui.available_width(), 22.0],
                                     );
                                     confirm_rename |= confirm;
@@ -1096,6 +1097,7 @@ impl MyApp {
                                         rename_target.as_ref(),
                                         &mut self.rename_name,
                                         &mut self.rename_focus_pending,
+                                        egui::Align::Center,
                                         [ui.available_width(), 28.0],
                                     );
                                     confirm_rename |= confirm;
@@ -1153,7 +1155,7 @@ impl MyApp {
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 2.0))),
                         |ui| {
-                            ui.horizontal_centered(|ui| {
+                            ui.horizontal(|ui| {
                                 draw_item_icon(
                                     ui,
                                     &ctx,
@@ -1170,6 +1172,7 @@ impl MyApp {
                                     rename_target.as_ref(),
                                     &mut self.rename_name,
                                     &mut self.rename_focus_pending,
+                                    egui::Align::Min,
                                     [ui.available_width(), 24.0],
                                 );
                                 confirm_rename |= confirm;
@@ -1258,6 +1261,7 @@ impl MyApp {
                                         rename_target.as_ref(),
                                         &mut self.rename_name,
                                         &mut self.rename_focus_pending,
+                                        egui::Align::Center,
                                         [ui.available_width(), 32.0],
                                     );
                                     confirm_rename |= confirm;
@@ -1379,6 +1383,7 @@ impl MyApp {
                             rename_target.as_ref(),
                             &mut self.rename_name,
                             &mut self.rename_focus_pending,
+                            egui::Align::Center,
                             [rect.width().max(80.0), 26.0],
                         )
                     })
@@ -1436,17 +1441,50 @@ fn show_entry_name(
     rename_target: Option<&PathBuf>,
     rename_name: &mut String,
     rename_focus_pending: &mut bool,
+    text_align: egui::Align,
     size: [f32; 2],
 ) -> (bool, bool) {
     if rename_target.map(PathBuf::as_path) != Some(path) {
-        ui.add_sized(size, egui::Label::new(name).truncate().selectable(false));
+        let label = egui::Label::new(name)
+            .truncate()
+            .selectable(false)
+            .halign(text_align);
+        if text_align == egui::Align::Min {
+            ui.allocate_ui_with_layout(
+                Vec2::new(size[0], size[1]),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(label);
+                },
+            );
+        } else {
+            ui.add_sized(size, label);
+        }
         return (false, false);
     }
 
-    let response = ui.add_sized(
-        size,
-        egui::TextEdit::singleline(rename_name).id_salt(("rename_entry", path)),
-    );
+    let response = if text_align == egui::Align::Min {
+        ui.allocate_ui_with_layout(
+            Vec2::new(size[0], size[1]),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(rename_name)
+                        .id_salt(("rename_entry", path))
+                        .desired_width(size[0])
+                        .align(egui::Align2::LEFT_CENTER),
+                )
+            },
+        )
+        .inner
+    } else {
+        ui.add_sized(
+            size,
+            egui::TextEdit::singleline(rename_name)
+                .id_salt(("rename_entry", path))
+                .align(egui::Align2::CENTER_CENTER),
+        )
+    };
     if *rename_focus_pending {
         response.request_focus();
         let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();

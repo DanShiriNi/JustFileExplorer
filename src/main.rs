@@ -388,6 +388,23 @@ enum TabAction {
     Close(u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutObject {
+    QuickAccess,
+    FolderPage,
+    FileInfo,
+}
+
+impl LayoutObject {
+    fn title(self) -> &'static str {
+        match self {
+            Self::QuickAccess => "Быстрый доступ",
+            Self::FolderPage => "Страница текущего пути",
+            Self::FileInfo => "Информация о файле/папке",
+        }
+    }
+}
+
 enum PaneNode {
     Leaf {
         id: u64,
@@ -710,6 +727,10 @@ struct MyApp {
     shell_sender: Sender<ShellTask>,
     sidebar_width: f32,
     sidebar_resize_pointer_offset: Option<f32>,
+    layout_objects: Vec<LayoutObject>,
+    inactive_layout_objects: Vec<LayoutObject>,
+    layout_dragging: Option<LayoutObject>,
+    layout_move_mode: bool,
     file_info_visible: bool,
     file_info_visible_shared: Arc<AtomicBool>,
     convert_size_units: bool,
@@ -860,6 +881,14 @@ impl MyApp {
             shell_sender,
             sidebar_width: 250.0,
             sidebar_resize_pointer_offset: None,
+            layout_objects: vec![
+                LayoutObject::QuickAccess,
+                LayoutObject::FolderPage,
+                LayoutObject::FileInfo,
+            ],
+            inactive_layout_objects: Vec::new(),
+            layout_dragging: None,
+            layout_move_mode: false,
             file_info_visible: false,
             file_info_visible_shared: Arc::new(AtomicBool::new(false)),
             convert_size_units: true,
@@ -4101,67 +4130,281 @@ impl eframe::App for MyApp {
                     .stroke(egui::Stroke::NONE),
             )
             .show(ui, |ui| {
-                let available_rect = ui.available_rect_before_wrap();
-                let max_sidebar_width = (available_rect.width() - 120.0).max(0.0);
-                let sidebar_width = self
-                    .sidebar_width
-                    .clamp(180.0, 500.0)
-                    .min(max_sidebar_width);
-                let sidebar_rect = Rect::from_min_max(
-                    available_rect.min,
-                    egui::pos2(available_rect.min.x + sidebar_width, available_rect.max.y),
-                );
-                let mut sidebar_target = None;
-                ui.scope_builder(egui::UiBuilder::new().max_rect(sidebar_rect), |ui| {
-                    ui.set_clip_rect(sidebar_rect);
-                    sidebar_target = self.show_sidebar(ui);
-                });
-                let resize_rect = Rect::from_min_max(
-                    egui::pos2(sidebar_rect.max.x - 2.0, available_rect.min.y),
-                    egui::pos2(sidebar_rect.max.x + 3.0, available_rect.max.y),
-                );
-                let resize_response = ui.interact(
-                    resize_rect,
-                    ui.make_persistent_id("folder_sidebar_resize"),
-                    Sense::drag(),
-                );
-                if resize_response.hovered() || resize_response.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                let mut available_rect = ui.available_rect_before_wrap();
+                if self.layout_move_mode {
+                    let toolbar_rect = Rect::from_min_size(
+                        available_rect.min,
+                        Vec2::new(available_rect.width(), 36.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(35, 45, 58))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Перемещение объектов")
+                                            .strong()
+                                            .color(Color32::from_rgb(170, 205, 235)),
+                                    );
+                                    ui.separator();
+                                    ui.label("Перетащите панель за ⠿");
+                                    let mut restore_index = None;
+                                    for (index, object) in
+                                        self.inactive_layout_objects.iter().copied().enumerate()
+                                    {
+                                        if ui
+                                            .small_button(format!("＋ {}", object.title()))
+                                            .clicked()
+                                        {
+                                            restore_index = Some(index);
+                                        }
+                                    }
+                                    if let Some(index) = restore_index {
+                                        self.layout_objects
+                                            .push(self.inactive_layout_objects.remove(index));
+                                    }
+                                });
+                            });
+                    });
+                    available_rect.min.y += 36.0;
                 }
-                if resize_response.drag_started() {
-                    self.sidebar_resize_pointer_offset = resize_response
-                        .interact_pointer_pos()
-                        .map(|pointer| sidebar_rect.max.x + 0.5 - pointer.x);
-                }
-                if resize_response.dragged() {
-                    if let (Some(offset), Some(pointer)) = (
-                        self.sidebar_resize_pointer_offset,
-                        resize_response.interact_pointer_pos(),
-                    ) {
-                        self.sidebar_width = (pointer.x + offset - available_rect.min.x - 0.5)
-                            .clamp(180.0, 500.0)
-                            .min(max_sidebar_width);
+                let visible_objects: Vec<_> = self
+                    .layout_objects
+                    .iter()
+                    .copied()
+                    .filter(|object| *object != LayoutObject::FileInfo || self.file_info_visible)
+                    .collect();
+                let gap_width = 1.0;
+                let content_width = (available_rect.width()
+                    - gap_width * visible_objects.len().saturating_sub(1) as f32)
+                    .max(0.0);
+                let info_width = if visible_objects.contains(&LayoutObject::FileInfo) {
+                    FILE_INFO_PANEL_WIDTH.min(
+                        (available_rect.width() * 0.45)
+                            .max(220.0)
+                            .min(available_rect.width()),
+                    )
+                } else {
+                    0.0
+                };
+                let has_page = visible_objects.contains(&LayoutObject::FolderPage);
+                let max_sidebar_width =
+                    (content_width - info_width - if has_page { 120.0 } else { 0.0 }).max(0.0);
+                let sidebar_width = if visible_objects.contains(&LayoutObject::QuickAccess) {
+                    self.sidebar_width
+                        .clamp(180.0, 500.0)
+                        .min(max_sidebar_width)
+                } else {
+                    0.0
+                };
+                let page_width = if has_page {
+                    (content_width - sidebar_width - info_width).max(0.0)
+                } else {
+                    0.0
+                };
+                let sidebar_before_page = self
+                    .layout_objects
+                    .iter()
+                    .position(|object| *object == LayoutObject::QuickAccess)
+                    .zip(
+                        self.layout_objects
+                            .iter()
+                            .position(|object| *object == LayoutObject::FolderPage),
+                    )
+                    .is_none_or(|(sidebar_index, page_index)| sidebar_index < page_index);
+                let mut layout_rects = Vec::with_capacity(visible_objects.len());
+                let mut next_x = available_rect.min.x;
+                for (index, object) in visible_objects.iter().copied().enumerate() {
+                    let width = if visible_objects.len() == 1 {
+                        content_width
+                    } else {
+                        match object {
+                            LayoutObject::QuickAccess => sidebar_width,
+                            LayoutObject::FolderPage => page_width,
+                            LayoutObject::FileInfo => info_width,
+                        }
+                    };
+                    let rect = Rect::from_min_max(
+                        egui::pos2(next_x, available_rect.min.y),
+                        egui::pos2(next_x + width, available_rect.max.y),
+                    );
+                    layout_rects.push((object, rect));
+                    next_x += width;
+                    if index + 1 < visible_objects.len() {
+                        next_x += gap_width;
+                        ui.painter().vline(
+                            next_x - gap_width * 0.5,
+                            available_rect.top()..=available_rect.bottom(),
+                            egui::Stroke::new(1.0, Color32::from_rgb(50, 50, 50)),
+                        );
                     }
                 }
-                if resize_response.drag_stopped() {
-                    self.sidebar_resize_pointer_offset = None;
-                }
-                let content_min = egui::pos2(resize_rect.max.x, available_rect.min.y);
-                let content_rect = Rect::from_min_max(content_min, available_rect.max);
-                ui.painter().vline(
-                    resize_rect.center().x,
-                    sidebar_rect.top()..=sidebar_rect.bottom(),
-                    egui::Stroke::new(1.0, Color32::from_rgb(50, 50, 50)),
-                );
+
+                let mut sidebar_target = None;
+                let mut removed_layout_object = None;
                 self.pane_rects.clear();
                 self.pane_header_rects.clear();
                 self.pane_tab_rects.clear();
-                let mut panes = std::mem::replace(
-                    &mut self.pane_root,
-                    PaneNode::leaf(unique_id(), self.active_tab_id),
-                );
-                self.render_pane_tree(ui, &mut panes, content_rect);
-                self.pane_root = panes;
+                for &(object, rect) in &layout_rects {
+                    let content_rect = if self.layout_move_mode {
+                        let header_rect = Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(rect.max.x, (rect.min.y + 32.0).min(rect.max.y)),
+                        );
+                        let mut delete_object = false;
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                            egui::Frame::new()
+                                .fill(if self.layout_dragging == Some(object) {
+                                    Color32::from_rgb(48, 72, 96)
+                                } else {
+                                    Color32::from_rgb(40, 40, 40)
+                                })
+                                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(90, 150, 200)))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (handle_rect, handle_response) = ui
+                                            .allocate_exact_size(
+                                                Vec2::new(26.0, 24.0),
+                                                Sense::drag(),
+                                            );
+                                        ui.painter().text(
+                                            handle_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "⠿",
+                                            egui::FontId::proportional(18.0),
+                                            Color32::from_rgb(200, 220, 240),
+                                        );
+                                        let handle_response =
+                                            handle_response.on_hover_text("Перетащить панель");
+                                        if handle_response.drag_started() {
+                                            self.layout_dragging = Some(object);
+                                        }
+                                        ui.label(object.title());
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    delete_object = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        });
+                        if delete_object {
+                            removed_layout_object = Some(object);
+                        }
+                        Rect::from_min_max(header_rect.left_bottom(), rect.max)
+                    } else {
+                        rect
+                    };
+                    match object {
+                        LayoutObject::QuickAccess => {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                                ui.set_clip_rect(content_rect);
+                                sidebar_target = self.show_sidebar(ui);
+                            });
+                            let resize_x = if sidebar_before_page {
+                                rect.right()
+                            } else {
+                                rect.left()
+                            };
+                            let resize_rect = Rect::from_min_max(
+                                egui::pos2(resize_x - 2.5, available_rect.min.y),
+                                egui::pos2(resize_x + 2.5, available_rect.max.y),
+                            );
+                            let resize_response = ui.interact(
+                                resize_rect,
+                                ui.make_persistent_id("folder_sidebar_resize"),
+                                Sense::drag(),
+                            );
+                            if resize_response.hovered() || resize_response.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            }
+                            if resize_response.drag_started() {
+                                self.sidebar_resize_pointer_offset = resize_response
+                                    .interact_pointer_pos()
+                                    .map(|pointer| pointer.x - resize_x);
+                            }
+                            if resize_response.dragged() {
+                                if let (Some(offset), Some(pointer)) = (
+                                    self.sidebar_resize_pointer_offset,
+                                    resize_response.interact_pointer_pos(),
+                                ) {
+                                    let boundary = pointer.x - offset;
+                                    let width = if sidebar_before_page {
+                                        boundary - rect.left()
+                                    } else {
+                                        rect.right() - boundary
+                                    };
+                                    self.sidebar_width =
+                                        width.clamp(180.0, 500.0).min(max_sidebar_width);
+                                }
+                            }
+                            if resize_response.drag_stopped() {
+                                self.sidebar_resize_pointer_offset = None;
+                            }
+                        }
+                        LayoutObject::FolderPage => {
+                            let mut panes = std::mem::replace(
+                                &mut self.pane_root,
+                                PaneNode::leaf(unique_id(), self.active_tab_id),
+                            );
+                            self.render_pane_tree(ui, &mut panes, content_rect);
+                            self.pane_root = panes;
+                        }
+                        LayoutObject::FileInfo => {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                                self.show_file_info_panel(ui);
+                            });
+                        }
+                    }
+                }
+                if let Some(object) = removed_layout_object {
+                    self.layout_objects.retain(|active| *active != object);
+                    self.inactive_layout_objects.push(object);
+                    self.layout_dragging = None;
+                }
+                if let Some(dragged) = self.layout_dragging {
+                    if let Some(pointer) = ctx.input(|input| input.pointer.interact_pos()) {
+                        if let Some((target_object, target_rect)) =
+                            layout_rects.iter().find(|(_, rect)| rect.contains(pointer))
+                        {
+                            ui.painter().rect_stroke(
+                                *target_rect,
+                                0.0,
+                                egui::Stroke::new(2.0, Color32::from_rgb(100, 170, 220)),
+                                egui::StrokeKind::Inside,
+                            );
+                            if ctx.input(|input| input.pointer.any_released()) {
+                                if let Some(from_index) = self
+                                    .layout_objects
+                                    .iter()
+                                    .position(|object| *object == dragged)
+                                {
+                                    let target_index = self
+                                        .layout_objects
+                                        .iter()
+                                        .position(|object| object == target_object)
+                                        .unwrap_or(from_index);
+                                    if from_index != target_index {
+                                        let moved = self.layout_objects.remove(from_index);
+                                        self.layout_objects.insert(target_index, moved);
+                                    }
+                                }
+                                self.layout_dragging = None;
+                            } else {
+                                ctx.request_repaint();
+                            }
+                        } else if ctx.input(|input| input.pointer.any_released()) {
+                            self.layout_dragging = None;
+                        } else {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 if let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) {
                     if let Some((pane_id, _)) = self
                         .pane_rects
@@ -4504,42 +4747,9 @@ impl MyApp {
                         folder_rect.min + Vec2::new(left_margin, 0.0),
                         folder_rect.max,
                     );
-                    let (page_rect, file_info_rect) = if self.file_info_visible {
-                        let panel_width = FILE_INFO_PANEL_WIDTH.min(
-                            (folder_content_rect.width() * 0.45)
-                                .max(220.0)
-                                .min(folder_content_rect.width()),
-                        );
-                        let split_x = folder_content_rect.max.x - panel_width;
-                        (
-                            Rect::from_min_max(
-                                folder_content_rect.min,
-                                egui::pos2(split_x - 1.0, folder_content_rect.max.y),
-                            ),
-                            Rect::from_min_max(
-                                egui::pos2(split_x, folder_content_rect.min.y),
-                                folder_content_rect.max,
-                            ),
-                        )
-                    } else {
-                        (
-                            folder_content_rect,
-                            Rect::from_min_size(folder_content_rect.min, Vec2::ZERO),
-                        )
-                    };
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(page_rect), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(folder_content_rect), |ui| {
                         self.show_folder_page(ui);
                     });
-                    if self.file_info_visible {
-                        ui.painter().vline(
-                            file_info_rect.left(),
-                            file_info_rect.top()..=file_info_rect.bottom(),
-                            egui::Stroke::new(1.0, Color32::from_rgb(55, 55, 55)),
-                        );
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(file_info_rect), |ui| {
-                            self.show_file_info_panel(ui);
-                        });
-                    }
                     if margin_response.is_some_and(|response| response.secondary_clicked()) {
                         let background = self.folder.clone().unwrap_or_else(|| {
                             PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
@@ -5001,7 +5211,7 @@ impl MyApp {
                 let button_height = ui.available_height();
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                    let drag_width = (ui.available_width() - WINDOW_BUTTON_WIDTH * 4.0).max(0.0);
+                    let drag_width = (ui.available_width() - WINDOW_BUTTON_WIDTH * 5.0).max(0.0);
                     let (_drag_rect, drag_response) = ui.allocate_exact_size(
                         Vec2::new(drag_width, button_height),
                         Sense::click_and_drag(),
@@ -5014,6 +5224,14 @@ impl MyApp {
                         Self::toggle_maximize(&ctx);
                     }
 
+                    let mut layout_move_mode = self.layout_move_mode;
+                    self.window_button(ui, WindowButton::Customize, button_height, || {
+                        layout_move_mode = !layout_move_mode;
+                    });
+                    self.layout_move_mode = layout_move_mode;
+                    if !self.layout_move_mode {
+                        self.layout_dragging = None;
+                    }
                     let settings_open_shared = Arc::clone(&self.settings_open_shared);
                     self.window_button(ui, WindowButton::Settings, button_height, move || {
                         settings_open_shared.store(true, Ordering::Relaxed);
@@ -5040,6 +5258,11 @@ impl MyApp {
     ) {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(WINDOW_BUTTON_WIDTH, height), Sense::click());
+        if button == WindowButton::Customize {
+            response
+                .clone()
+                .on_hover_text("Включить/выключить перемещение панелей");
+        }
 
         let background = if response.hovered() {
             if button == WindowButton::Close {
@@ -5047,6 +5270,8 @@ impl MyApp {
             } else {
                 Color32::from_white_alpha(64)
             }
+        } else if button == WindowButton::Customize && self.layout_move_mode {
+            Color32::from_rgb(55, 105, 145)
         } else {
             Color32::TRANSPARENT
         };
@@ -5116,6 +5341,7 @@ impl MyApp {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WindowButton {
+    Customize,
     Settings,
     Minimize,
     Maximize,
@@ -6953,6 +7179,25 @@ fn place_row(
 }
 
 fn paint_window_icon(ui: &egui::Ui, rect: Rect, button: WindowButton) {
+    if button == WindowButton::Customize {
+        let center = rect.center();
+        let painter = ui.painter();
+        let color = Color32::from_rgb(220, 220, 220);
+        for offset in [-4.0, 0.0, 4.0] {
+            let y = center.y + offset;
+            painter.line_segment(
+                [egui::pos2(center.x - 6.0, y), egui::pos2(center.x + 6.0, y)],
+                egui::Stroke::new(1.3, color),
+            );
+            painter.circle_filled(
+                egui::pos2(center.x + if offset == 0.0 { 2.0 } else { -2.0 }, y),
+                1.6,
+                color,
+            );
+        }
+        return;
+    }
+
     if button == WindowButton::Settings {
         let center = rect.center();
         let painter = ui.painter();
@@ -6969,6 +7214,7 @@ fn paint_window_icon(ui: &egui::Ui, rect: Rect, button: WindowButton) {
     }
 
     let (uri, svg) = match button {
+        WindowButton::Customize => unreachable!("customization icon is painted before SVG match"),
         WindowButton::Settings => unreachable!("settings icon is painted before SVG match"),
         WindowButton::Minimize => (
             "bytes://window-controls/minimize.svg",

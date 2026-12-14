@@ -1745,7 +1745,10 @@ fn delete_items_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
         ..Default::default()
     };
     let result = unsafe { SHFileOperationW(&mut operation) };
-    if result != 0 || operation.fAnyOperationsAborted.as_bool() {
+    if operation.fAnyOperationsAborted.as_bool() {
+        return Ok(());
+    }
+    if result != 0 {
         return Err(String::from(
             "Не удалось переместить все выбранные элементы в корзину.",
         ));

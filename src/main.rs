@@ -4768,7 +4768,12 @@ impl MyApp {
                         folder_rect.max,
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(folder_content_rect), |ui| {
-                        self.show_folder_page(ui);
+                        egui::ScrollArea::horizontal()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width().max(640.0));
+                                self.show_folder_page(ui);
+                            });
                     });
                     if margin_response.is_some_and(|response| response.secondary_clicked()) {
                         let background = self.folder.clone().unwrap_or_else(|| {

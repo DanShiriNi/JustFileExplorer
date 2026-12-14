@@ -976,8 +976,13 @@ impl MyApp {
                         ui.heading(group_title(entry, self.grouping));
                         previous_group = Some(group);
                     }
-                    let (rect, response) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
+                    let (rect, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
+                    let response = ui.interact(
+                        rect,
+                        ui.make_persistent_id(("drive_row", &entry.path)),
+                        Sense::click(),
+                    );
                     paint_item_background(
                         ui,
                         rect,
@@ -1057,8 +1062,13 @@ impl MyApp {
                                 break;
                             }
                             let entry = &self.entries[index];
-                            let (rect, response) = ui.allocate_exact_size(
+                            let (rect, _) = ui.allocate_exact_size(
                                 Vec2::new(tile_width - 8.0, tile_height - 8.0),
+                                Sense::hover(),
+                            );
+                            let response = ui.interact(
+                                rect,
+                                ui.make_persistent_id(("drive_tile", &entry.path)),
                                 Sense::click(),
                             );
                             paint_item_background(

@@ -57,12 +57,24 @@ pub(super) fn show_item(
     selection: crate::context_menu::MenuSelection,
 ) -> Result<Option<crate::context_menu::Action>, String> {
     let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let allow_rename = path.file_name().is_some() && path.parent().is_some();
+    let allow_rename = (path.file_name().is_some() && path.parent().is_some())
+        || is_drive_root(path);
     with_com(|| unsafe {
         let item_pidl = parse_display_name(PCWSTR(wide_path.as_ptr()))
             .map_err(|error| format!("Не удалось открыть путь «{}»: {error}", path.display()))?;
         show_item_pidl(&item_pidl, allow_rename, path.parent(), selection)
     })
+}
+
+fn is_drive_root(path: &Path) -> bool {
+    use std::path::Component;
+
+    let components: Vec<_> = path.components().collect();
+    matches!(
+        components.as_slice(),
+        [Component::Prefix(_), Component::RootDir]
+            | [Component::RootDir]
+    )
 }
 
 pub(super) fn show_shell_item(

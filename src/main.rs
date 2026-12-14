@@ -718,6 +718,8 @@ struct MyApp {
     selected: Option<PathBuf>,
     selected_items: Vec<PathBuf>,
     selection_anchor: Option<PathBuf>,
+    selection_drag_start: Option<egui::Pos2>,
+    selection_item_rects: Vec<(PathBuf, Rect)>,
     clipboard_paths: Vec<PathBuf>,
     clipboard_cut: bool,
     clipboard_hotkey_armed: bool,
@@ -869,6 +871,8 @@ impl MyApp {
             selected: None,
             selected_items: Vec::new(),
             selection_anchor: None,
+            selection_drag_start: None,
+            selection_item_rects: Vec::new(),
             clipboard_paths: Vec::new(),
             clipboard_cut: false,
             clipboard_hotkey_armed: false,
@@ -2950,10 +2954,11 @@ impl MyApp {
             );
         }
 
+        self.selection_item_rects.clear();
         let background_response = ui.interact(
             ui.available_rect_before_wrap(),
             ui.make_persistent_id("folder_page_background"),
-            Sense::click(),
+            Sense::click_and_drag(),
         );
         let item_context_menu_opened = if self.folder.is_none() {
             match self.mode {
@@ -2970,6 +2975,43 @@ impl MyApp {
         };
         if background_response.clicked() {
             self.clear_selection();
+        }
+        if background_response.drag_started() {
+            self.selection_drag_start = ui.input(|input| {
+                input
+                    .pointer
+                    .press_origin()
+                    .or_else(|| input.pointer.interact_pos())
+            });
+        }
+        if let Some(start) = self.selection_drag_start {
+            let (pointer_pos, primary_down) =
+                ui.input(|input| (input.pointer.interact_pos(), input.pointer.primary_down()));
+            if let Some(pointer_pos) = pointer_pos {
+                let selection_rect = Rect::from_two_pos(start, pointer_pos);
+                self.selected_items = self
+                    .selection_item_rects
+                    .iter()
+                    .filter(|(_, item_rect)| selection_rect.intersects(*item_rect))
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                self.selected = self.selected_items.last().cloned();
+                self.selection_anchor = self.selected_items.first().cloned();
+                ui.painter().rect_filled(
+                    selection_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(33, 150, 243, 80),
+                );
+                ui.painter().rect_stroke(
+                    selection_rect,
+                    0.0,
+                    egui::Stroke::new(1.0, Color32::from_rgb(0, 153, 255)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if !primary_down {
+                self.selection_drag_start = None;
+            }
         }
         if !item_context_menu_opened && background_response.secondary_clicked() {
             let background = self
@@ -3000,6 +3042,7 @@ impl MyApp {
                     }
                     let (rect, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
+                    self.selection_item_rects.push((entry.path.clone(), rect));
                     let response = ui.interact(
                         rect,
                         ui.make_persistent_id(("drive_row", &entry.path)),
@@ -3085,6 +3128,8 @@ impl MyApp {
                                 Sense::hover(),
                             );
                             let hit_rect = compact_grid_item_rect(rect, icon_size);
+                            self.selection_item_rects
+                                .push((entry.path.clone(), hit_rect));
                             let response = ui.interact(
                                 hit_rect,
                                 ui.make_persistent_id(("drive_tile", &entry.path)),
@@ -3246,6 +3291,7 @@ impl MyApp {
                     }
                     let (rect, response) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+                    self.selection_item_rects.push((entry.path.clone(), rect));
                     paint_item_background(ui, rect, &response, self.is_selected(&entry.path));
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 2.0))),
@@ -3350,6 +3396,8 @@ impl MyApp {
                                 Sense::hover(),
                             );
                             let hit_rect = compact_grid_item_rect(rect, icon_size);
+                            self.selection_item_rects
+                                .push((entry.path.clone(), hit_rect));
                             let response = ui.interact(
                                 hit_rect,
                                 ui.make_persistent_id(("folder_tile", &entry.path)),
@@ -3431,6 +3479,7 @@ impl MyApp {
         for (index, rect) in layouts {
             let entry = self.entries[index].clone();
             let rect = rect.shrink(2.0);
+            self.selection_item_rects.push((entry.path.clone(), rect));
             let is_renaming = rename_target.as_ref() == Some(&entry.path);
             let response = ui.interact(
                 rect,

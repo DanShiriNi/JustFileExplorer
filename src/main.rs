@@ -362,6 +362,12 @@ impl MyApp {
         match action {
             Some(context_menu::Action::Rename) => {
                 if let Some(path) = path {
+                    if is_drive_root(&path) {
+                        self.rename_name = drive_volume_name(&path).unwrap_or_default();
+                        self.rename_target = Some(path);
+                        self.rename_focus_pending = true;
+                        return;
+                    }
                     let Some(file_name) = path.file_name() else {
                         return;
                     };
@@ -425,6 +431,25 @@ impl MyApp {
         let Some(source) = self.rename_target.clone() else {
             return;
         };
+        if is_drive_root(&source) {
+            match set_drive_volume_name(&source, &self.rename_name) {
+                Ok(()) => {
+                    self.rename_target = None;
+                    self.rename_focus_pending = false;
+                    self.error = None;
+                    #[cfg(windows)]
+                    {
+                        self.entries = start_page_entries();
+                        self.sort_entries();
+                    }
+                    self.selected = Some(source);
+                }
+                Err(error) => {
+                    self.error = Some(format!("Не удалось переименовать диск: {error}"));
+                }
+            }
+            return;
+        }
         let name = self.rename_name.as_str();
         let mut components = Path::new(name).components();
         if name.trim().is_empty()
@@ -2049,6 +2074,50 @@ fn drive_volume_name(path: &Path) -> Option<String> {
     let len = name.iter().position(|character| *character == 0).unwrap_or(name.len());
     let name = String::from_utf16_lossy(&name[..len]);
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(not(windows))]
+fn drive_volume_name(_path: &Path) -> Option<String> {
+    None
+}
+
+fn is_drive_root(path: &Path) -> bool {
+    let components: Vec<_> = path.components().collect();
+    matches!(
+        components.as_slice(),
+        [Component::Prefix(_), Component::RootDir] | [Component::RootDir]
+    )
+}
+
+#[cfg(windows)]
+fn set_drive_volume_name(path: &Path, name: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::SetVolumeLabelW};
+
+    if name.contains('\0') {
+        return Err(String::from("Название не может содержать нулевой символ."));
+    }
+
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let name = name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        SetVolumeLabelW(PCWSTR(path.as_ptr()), PCWSTR(name.as_ptr()))
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn set_drive_volume_name(_path: &Path, _name: &str) -> Result<(), String> {
+    Err(String::from(
+        "Переименование дисков доступно только в Windows.",
+    ))
 }
 
 #[cfg(windows)]

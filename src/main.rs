@@ -5,6 +5,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
+    process::Command,
     sync::mpsc::{self, Receiver, Sender},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -29,6 +30,151 @@ const FILE_INFO_PANEL_WIDTH: f32 = 280.0;
 const TAB_BAR_HEIGHT: f32 = 38.0;
 const IPC_STALE_TIMEOUT_MS: u64 = 5_000;
 
+fn dragged_tab_cursor_image(title: &str) -> egui::CustomCursorImage {
+    use std::sync::Arc;
+
+    const WIDTH: usize = 220;
+    const HEIGHT: usize = 40;
+    const RADIUS: usize = 6;
+
+    let mut bgra = vec![0_u8; WIDTH * HEIGHT * 4];
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let dx = if x < RADIUS {
+                RADIUS - x
+            } else if x >= WIDTH - RADIUS {
+                x - (WIDTH - RADIUS - 1)
+            } else {
+                0
+            };
+            let dy = if y < RADIUS {
+                RADIUS - y
+            } else if y >= HEIGHT - RADIUS {
+                y - (HEIGHT - RADIUS - 1)
+            } else {
+                0
+            };
+            if dx * dx + dy * dy > RADIUS * RADIUS {
+                continue;
+            }
+
+            let border = x == 0 || x == WIDTH - 1 || y == 0 || y == HEIGHT - 1;
+            let (red, green, blue) = if border { (96, 165, 250) } else { (48, 48, 48) };
+            let pixel = (y * WIDTH + x) * 4;
+            bgra[pixel..pixel + 4].copy_from_slice(&[blue, green, red, 255]);
+        }
+    }
+
+    #[cfg(windows)]
+    draw_drag_cursor_title(&mut bgra, title);
+
+    let mut rgba = bgra;
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        if pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0 {
+            pixel[3] = 255;
+        }
+    }
+
+    egui::CustomCursorImage {
+        rgba: Arc::from(rgba),
+        size: [WIDTH as u16, HEIGHT as u16],
+        hotspot: [10, 10],
+    }
+}
+
+#[cfg(windows)]
+fn draw_drag_cursor_title(bgra: &mut [u8], title: &str) {
+    use std::mem::size_of;
+    use windows::core::w;
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+        SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
+        OUT_DEFAULT_PRECIS, TRANSPARENT,
+    };
+
+    const WIDTH: i32 = 220;
+    const HEIGHT: i32 = 40;
+
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return;
+        }
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: WIDTH,
+                biHeight: -HEIGHT,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            return;
+        }
+
+        let previous_bitmap = SelectObject(dc, bitmap.into());
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
+
+        let font = CreateFontW(
+            -15,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            DEFAULT_QUALITY,
+            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+            w!("Segoe UI"),
+        );
+        if !font.is_invalid() {
+            let previous_font = SelectObject(dc, font.into());
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, COLORREF(0x00ff_ffff));
+            let mut text: Vec<u16> = title.encode_utf16().collect();
+            let mut rect = RECT {
+                left: 12,
+                top: 0,
+                right: WIDTH - 10,
+                bottom: HEIGHT,
+            };
+            let _ = DrawTextW(
+                dc,
+                &mut text,
+                &mut rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let _ = SelectObject(dc, previous_font);
+            let _ = DeleteObject(font.into());
+        }
+
+        std::ptr::copy_nonoverlapping(bits.cast::<u8>(), bgra.as_mut_ptr(), bgra.len());
+        let _ = SelectObject(dc, previous_bitmap);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+    }
+}
+
 fn unique_id() -> u64 {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let time = SystemTime::now()
@@ -42,6 +188,54 @@ fn unique_id() -> u64 {
 
 fn contains_px(rect: [i32; 4], point: [i32; 2]) -> bool {
     point[0] >= rect[0] && point[0] <= rect[2] && point[1] >= rect[1] && point[1] <= rect[3]
+}
+
+fn spawn_window_with_tab(tab: &TabState) -> std::io::Result<()> {
+    let payload = serde_json::to_vec(tab).map_err(std::io::Error::other)?;
+    let payload_path =
+        std::env::temp_dir().join(format!("eframe_folder_tab_transfer_{}.json", unique_id()));
+    let mut payload_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&payload_path)?;
+    if let Err(error) = payload_file.write_all(&payload) {
+        drop(payload_file);
+        let _ = std::fs::remove_file(&payload_path);
+        return Err(error);
+    }
+    drop(payload_file);
+
+    let result = std::env::current_exe().and_then(|executable| {
+        Command::new(executable)
+            .arg("--tab-transfer")
+            .arg(&payload_path)
+            .spawn()
+            .map(|_| ())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(payload_path);
+    }
+    result
+}
+
+fn transferred_tab_from_args() -> std::io::Result<Option<TabState>> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let Some(index) = args.iter().position(|arg| arg == "--tab-transfer") else {
+        return Ok(None);
+    };
+    let Some(path) = args.get(index + 1).map(PathBuf::from) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "не указан файл передаваемой вкладки",
+        ));
+    };
+    let payload = std::fs::read(&path);
+    let cleanup = std::fs::remove_file(path);
+    let payload = payload?;
+    cleanup?;
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(std::io::Error::other)
 }
 
 #[cfg(target_os = "windows")]
@@ -464,6 +658,10 @@ struct MyApp {
     device_state: DeviceState,
     local_tab_drag: Option<u64>,
     active_tab_drag: bool,
+    active_drag_tab_id: Option<u64>,
+    active_drag_source_pane: Option<u64>,
+    active_drag_title: Option<String>,
+    drag_cursor_image: Option<(String, egui::CustomCursorImage)>,
     external_tab_drag_pos: Option<egui::Pos2>,
     pending_tab_actions: Vec<TabAction>,
     calibrated_origin_px: [i32; 2],
@@ -519,7 +717,7 @@ struct MyApp {
 }
 
 impl MyApp {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(ctx: egui::Context, transferred_tab: Option<TabState>) -> Self {
         let (background_sender, background_receiver) = mpsc::channel::<BackgroundResult>();
         let (drive_scan_sender, drive_scan_receiver) = mpsc::channel::<()>();
         let (sidebar_scan_sender, sidebar_scan_receiver) = mpsc::channel::<PathBuf>();
@@ -577,7 +775,16 @@ impl MyApp {
             }
         });
 
-        let initial_tab_id = unique_id();
+        let is_transferred_tab = transferred_tab.is_some();
+        let initial_tab = transferred_tab.unwrap_or_else(|| TabState {
+            id: unique_id(),
+            folder: None,
+            navigation_history: Vec::new(),
+            path_text: String::new(),
+            editing_path: false,
+            focus_path_input: false,
+        });
+        let initial_tab_id = initial_tab.id;
         let initial_pane_id = unique_id();
         let (ipc, ipc_error) = match IpcBus::new() {
             Ok(ipc) => (Some(ipc), None),
@@ -587,14 +794,7 @@ impl MyApp {
             ),
         };
         let mut app = Self {
-            tabs: vec![TabState {
-                id: initial_tab_id,
-                folder: None,
-                navigation_history: Vec::new(),
-                path_text: String::new(),
-                editing_path: false,
-                focus_path_input: false,
-            }],
+            tabs: vec![initial_tab.clone()],
             pane_root: PaneNode::leaf(initial_pane_id, initial_tab_id),
             active_tab_id: initial_tab_id,
             focused_pane_id: initial_pane_id,
@@ -607,6 +807,10 @@ impl MyApp {
             device_state: DeviceState::new(),
             local_tab_drag: None,
             active_tab_drag: false,
+            active_drag_tab_id: None,
+            active_drag_source_pane: None,
+            active_drag_title: None,
+            drag_cursor_image: None,
             external_tab_drag_pos: None,
             pending_tab_actions: Vec::new(),
             calibrated_origin_px: [0, 0],
@@ -661,6 +865,19 @@ impl MyApp {
             scan_warnings: Vec::new(),
         };
         app.request_drive_refresh();
+        if is_transferred_tab {
+            app.navigation_history = initial_tab.navigation_history.clone();
+            if let Some(folder) = initial_tab.folder.clone() {
+                app.open_folder_without_history(folder);
+            } else {
+                app.show_this_computer_without_history();
+            }
+            app.navigation_history = initial_tab.navigation_history;
+            app.path_text = initial_tab.path_text;
+            app.editing_path = initial_tab.editing_path;
+            app.focus_path_input = initial_tab.focus_path_input;
+            app.sync_active_tab();
+        }
         app
     }
 
@@ -792,6 +1009,22 @@ impl MyApp {
             self.focused_pane_id = pane_id;
             self.activate_tab(tab_id);
         }
+    }
+
+    fn tab_insertion_index(
+        tab_rects: &[(u64, u64, Rect)],
+        pane_id: u64,
+        dragged_tab_id: u64,
+        pointer_x: f32,
+    ) -> usize {
+        tab_rects
+            .iter()
+            .filter(|(rect_pane_id, tab_id, rect)| {
+                *rect_pane_id == pane_id
+                    && *tab_id != dragged_tab_id
+                    && pointer_x >= rect.center().x
+            })
+            .count()
     }
 
     fn split_tab_into_pane(
@@ -3925,11 +4158,32 @@ impl eframe::App for MyApp {
             });
 
         self.show_resize_handles(ui);
+        self.update_dragged_tab_cursor(&ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 }
 
 impl MyApp {
+    fn update_dragged_tab_cursor(&mut self, ctx: &egui::Context) {
+        let Some(title) = self.active_drag_title.as_deref() else {
+            ctx.set_cursor_image(None);
+            return;
+        };
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        if self
+            .drag_cursor_image
+            .as_ref()
+            .is_none_or(|(cached_title, _)| cached_title != title)
+        {
+            self.drag_cursor_image = Some((title.to_owned(), dragged_tab_cursor_image(title)));
+        }
+        ctx.set_cursor_image(
+            self.drag_cursor_image
+                .as_ref()
+                .map(|(_, image)| image.clone()),
+        );
+    }
+
     fn tab_title(tab: &TabState) -> String {
         tab.folder
             .as_ref()
@@ -4052,11 +4306,7 @@ impl MyApp {
                     header_rect.min,
                     egui::pos2(header_rect.max.x - 42.0, header_rect.max.y),
                 );
-                let tab_width = if tab_ids.is_empty() {
-                    0.0
-                } else {
-                    190.0
-                };
+                let tab_width = if tab_ids.is_empty() { 0.0 } else { 190.0 };
                 ui.push_id(("folder_tab_bar", *id), |ui| {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(tab_area_rect), |ui| {
                         egui::ScrollArea::horizontal()
@@ -4126,12 +4376,12 @@ impl MyApp {
                                             egui::FontId::proportional(13.0),
                                             Color32::from_rgb(225, 225, 225),
                                         );
-                                        tab_response
-                                            .clone()
-                                            .on_hover_text(tab.folder.as_ref().map_or_else(
+                                        tab_response.clone().on_hover_text(
+                                            tab.folder.as_ref().map_or_else(
                                                 || "Этот компьютер".to_owned(),
                                                 |path| path.display().to_string(),
-                                            ));
+                                            ),
+                                        );
                                         if tab_response.clicked() {
                                             *selected_tab = Some(tab_id);
                                             self.focused_pane_id = *id;
@@ -4143,10 +4393,7 @@ impl MyApp {
                                         if show_close {
                                             let close_response = ui.interact(
                                                 close_rect,
-                                                ui.make_persistent_id((
-                                                    "close_folder_tab",
-                                                    tab_id,
-                                                )),
+                                                ui.make_persistent_id(("close_folder_tab", tab_id)),
                                                 Sense::click(),
                                             );
                                             ui.painter().text(
@@ -4268,28 +4515,77 @@ impl MyApp {
                     let pointer = self
                         .external_tab_drag_pos
                         .or_else(|| ui.ctx().input(|input| input.pointer.latest_pos()));
-                    if let Some(pointer) = pointer {
-                        if rect.contains(pointer) {
-                            let over_header = header_rect.contains(pointer);
+                    if let Some(pointer) = pointer.filter(|pointer| rect.contains(*pointer)) {
+                        if header_rect.contains(pointer) && tab_area_rect.contains(pointer) {
+                            if let Some(dragged_tab_id) = self.active_drag_tab_id {
+                                let target_tabs: Vec<_> = self
+                                    .pane_tab_rects
+                                    .iter()
+                                    .filter(|(pane_id, tab_id, _)| {
+                                        *pane_id == *id && *tab_id != dragged_tab_id
+                                    })
+                                    .collect();
+                                let insertion_index = if self.active_drag_source_pane == Some(*id) {
+                                    Self::tab_insertion_index(
+                                        &self.pane_tab_rects,
+                                        *id,
+                                        dragged_tab_id,
+                                        pointer.x,
+                                    )
+                                } else {
+                                    target_tabs.len()
+                                };
+                                let placeholder_x = target_tabs.get(insertion_index).map_or_else(
+                                    || {
+                                        target_tabs
+                                            .last()
+                                            .map_or(tab_area_rect.left() + 2.0, |(_, _, rect)| {
+                                                rect.right()
+                                            })
+                                    },
+                                    |(_, _, rect)| rect.left(),
+                                );
+                                let placeholder_rect = Rect::from_min_size(
+                                    egui::pos2(placeholder_x, header_rect.top() + 3.0),
+                                    Vec2::new(190.0, (header_rect.height() - 6.0).max(24.0)),
+                                );
+                                let painter = ui.painter().with_clip_rect(tab_area_rect);
+                                painter.rect_filled(
+                                    placeholder_rect,
+                                    egui::CornerRadius::same(5),
+                                    Color32::from_rgba_unmultiplied(59, 130, 246, 80),
+                                );
+                                painter.rect_stroke(
+                                    placeholder_rect,
+                                    egui::CornerRadius::same(5),
+                                    egui::Stroke::new(2.0, Color32::from_rgb(96, 165, 250)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let title = self
+                                    .tabs
+                                    .iter()
+                                    .find(|tab| tab.id == dragged_tab_id)
+                                    .map_or_else(|| "Переместить сюда".to_owned(), Self::tab_title);
+                                painter.text(
+                                    placeholder_rect.shrink2(Vec2::new(8.0, 0.0)).left_center(),
+                                    egui::Align2::LEFT_CENTER,
+                                    title,
+                                    egui::FontId::proportional(13.0),
+                                    Color32::WHITE,
+                                );
+                            }
+                        } else if !header_rect.contains(pointer) {
                             ui.painter().rect(
-                                if over_header { header_rect } else { rect },
+                                rect,
                                 egui::CornerRadius::same(3),
                                 Color32::from_rgba_unmultiplied(59, 130, 246, 30),
                                 egui::Stroke::new(2.0, Color32::from_rgb(96, 165, 250)),
                                 egui::StrokeKind::Inside,
                             );
                             ui.painter().text(
-                                if over_header {
-                                    header_rect.center()
-                                } else {
-                                    rect.center()
-                                },
+                                rect.center(),
                                 egui::Align2::CENTER_CENTER,
-                                if over_header {
-                                    "Переместить вкладку сюда"
-                                } else {
-                                    "Разделить экран"
-                                },
+                                "Разделить экран",
                                 egui::FontId::proportional(15.0),
                                 Color32::WHITE,
                             );
@@ -4301,6 +4597,10 @@ impl MyApp {
     }
 
     fn process_tab_transfers(&mut self, ctx: &egui::Context) {
+        let local_drag = self.local_tab_drag;
+        if local_drag.is_some() {
+            self.sync_active_tab();
+        }
         let Some(ipc) = &mut self.ipc else {
             return;
         };
@@ -4330,15 +4630,16 @@ impl MyApp {
             .unwrap_or_default()
             .as_millis() as u64;
         let my_id = self.window_id;
-        let local_drag = self.local_tab_drag;
         let local_tab =
             local_drag.and_then(|id| self.tabs.iter().find(|tab| tab.id == id).cloned());
         let source_pane = local_drag.and_then(|id| self.pane_root.pane_for_tab(id));
         let mut delivered = Vec::new();
         let mut remove_local = None;
         let mut local_drop = None;
+        let mut detached_tab = None;
         let mut external_drag_pos = None;
         let mut drag_is_active = false;
+        let mut active_drag_info = None;
         let state_result =
             ipc.with_state(|state| {
                 state
@@ -4390,6 +4691,10 @@ impl MyApp {
                                 active.cursor = cursor;
                                 active.updated_at = now;
                             }
+                            external_drag_pos = Some(egui::pos2(
+                                (cursor[0] - window_rect[0]) as f32 / ppp,
+                                (cursor[1] - window_rect[1]) as f32 / ppp,
+                            ));
                         } else {
                             state.active_drag = None;
                             if let Some(target) = state.windows.iter().find(|window| {
@@ -4408,6 +4713,8 @@ impl MyApp {
                                     (cursor[1] - window_rect[1]) as f32 / ppp,
                                 );
                                 local_drop = Some((drag.tab.id, drag.source_pane, local));
+                            } else {
+                                detached_tab = Some(drag.tab);
                             }
                         }
                     } else if now.saturating_sub(drag.updated_at) > IPC_STALE_TIMEOUT_MS {
@@ -4420,6 +4727,10 @@ impl MyApp {
                     }
                 }
                 drag_is_active = state.active_drag.is_some();
+                active_drag_info = state
+                    .active_drag
+                    .as_ref()
+                    .map(|drag| (drag.tab.id, drag.source_pane, Self::tab_title(&drag.tab)));
             });
         if let Err(error) = state_result {
             self.ipc_error = Some(format!("Ошибка IPC вкладок: {error}"));
@@ -4430,10 +4741,22 @@ impl MyApp {
             self.local_tab_drag = None;
         }
         self.active_tab_drag = drag_is_active;
+        self.active_drag_tab_id = active_drag_info.as_ref().map(|(tab_id, _, _)| *tab_id);
+        self.active_drag_source_pane = active_drag_info.as_ref().map(|(_, pane_id, _)| *pane_id);
+        self.active_drag_title = active_drag_info.map(|(_, _, title)| title);
         self.external_tab_drag_pos = external_drag_pos;
 
         if let Some(tab_id) = remove_local {
             self.remove_transferred_tab(tab_id);
+        }
+        if let Some(tab) = detached_tab {
+            match spawn_window_with_tab(&tab) {
+                Ok(()) => self.remove_transferred_tab(tab.id),
+                Err(error) => {
+                    self.ipc_error =
+                        Some(format!("Не удалось открыть вкладку в новом окне: {error}"));
+                }
+            }
         }
         if let Some((tab_id, source_pane, local_pos)) = local_drop {
             if let Some(pane_id) = self
@@ -4443,15 +4766,12 @@ impl MyApp {
                 .map(|(pane_id, _)| *pane_id)
             {
                 if pane_id == source_pane {
-                    let mut insertion_index = 0;
-                    for (rect_pane_id, other_tab_id, rect) in &self.pane_tab_rects {
-                        if *rect_pane_id == pane_id
-                            && *other_tab_id != tab_id
-                            && local_pos.x >= rect.center().x
-                        {
-                            insertion_index += 1;
-                        }
-                    }
+                    let insertion_index = Self::tab_insertion_index(
+                        &self.pane_tab_rects,
+                        pane_id,
+                        tab_id,
+                        local_pos.x,
+                    );
                     self.reorder_tab_in_pane(pane_id, tab_id, insertion_index);
                 } else {
                     self.move_tab_to_pane(tab_id, pane_id);
@@ -6456,7 +6776,8 @@ fn load_icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(bytes).expect("failed to load application icon")
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let transferred_tab = transferred_tab_from_args()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([800.0, 600.0])
@@ -6469,16 +6790,31 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Just File Explorer",
         options,
-        Box::new(|creation_context| {
+        Box::new(move |creation_context| {
             egui_extras::install_image_loaders(&creation_context.egui_ctx);
-            Ok(Box::new(MyApp::new(creation_context.egui_ctx.clone())))
+            Ok(Box::new(MyApp::new(
+                creation_context.egui_ctx.clone(),
+                transferred_tab,
+            )))
         }),
-    )
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragged_tab_uses_a_transparent_native_cursor_bitmap() {
+        let cursor = dragged_tab_cursor_image("Downloads");
+
+        assert_eq!(cursor.size, [220, 40]);
+        assert_eq!(cursor.hotspot, [10, 10]);
+        assert_eq!(cursor.rgba.len(), 220 * 40 * 4);
+        assert_eq!(cursor.rgba[3], 0);
+        assert_eq!(cursor.rgba[(20 * 220 + 20) * 4 + 3], 255);
+    }
 
     #[test]
     fn splitting_a_tab_keeps_it_in_its_new_pane() {
@@ -6519,6 +6855,30 @@ mod tests {
             }
             PaneNode::Split { .. } => panic!("expected a single pane"),
         }
+    }
+
+    #[test]
+    fn tab_drop_preview_index_matches_the_target_position() {
+        let rects = [
+            (
+                1,
+                10,
+                Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(90.0, 30.0)),
+            ),
+            (
+                1,
+                11,
+                Rect::from_min_size(egui::pos2(100.0, 0.0), Vec2::new(90.0, 30.0)),
+            ),
+            (
+                1,
+                12,
+                Rect::from_min_size(egui::pos2(200.0, 0.0), Vec2::new(90.0, 30.0)),
+            ),
+        ];
+
+        assert_eq!(MyApp::tab_insertion_index(&rects, 1, 10, 160.0), 1);
+        assert_eq!(MyApp::tab_insertion_index(&rects, 1, 10, 280.0), 2);
     }
 
     #[test]
@@ -6642,7 +7002,7 @@ mod tests {
 
     #[test]
     fn sorts_files_by_type_and_then_name() {
-        let mut app = MyApp::new(egui::Context::default());
+        let mut app = MyApp::new(egui::Context::default(), None);
         app.entries = vec![
             test_entry("b.txt", false),
             test_entry("z.rs", false),
@@ -6663,7 +7023,7 @@ mod tests {
 
     #[test]
     fn sorts_this_computer_drives_by_drive_letter_not_volume_name() {
-        let mut app = MyApp::new(egui::Context::default());
+        let mut app = MyApp::new(egui::Context::default(), None);
         app.entries = vec![
             test_entry("D:\\", true),
             test_entry("C:\\", true),
@@ -6685,7 +7045,7 @@ mod tests {
 
     #[test]
     fn grouping_keeps_matching_types_together() {
-        let mut app = MyApp::new(egui::Context::default());
+        let mut app = MyApp::new(egui::Context::default(), None);
         app.entries = vec![
             test_entry("a.txt", false),
             test_entry("z.rs", false),

@@ -167,6 +167,7 @@ impl DisplayMode {
 
 struct MyApp {
     folder: Option<PathBuf>,
+    navigation_history: Vec<Option<PathBuf>>,
     entries: Vec<FileEntry>,
     folder_snapshot: Vec<FolderSnapshotEntry>,
     last_folder_check: Instant,
@@ -198,6 +199,7 @@ impl MyApp {
     fn new() -> Self {
         Self {
             folder: None,
+            navigation_history: Vec::new(),
             entries: start_page_entries(),
             folder_snapshot: Vec::new(),
             last_folder_check: Instant::now(),
@@ -232,29 +234,10 @@ impl MyApp {
             || self.grouping == GroupingCriterion::Weight;
         match read_folder(&folder, with_sizes) {
             Ok((entries, warnings)) => {
-                self.folder = Some(folder);
-                self.path_text = self
-                    .folder
-                    .as_ref()
-                    .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
-                self.editing_path = false;
-                self.folder_icon_path = None;
-                self.entries = entries;
-                self.folder_snapshot = self
-                    .folder
-                    .as_deref()
-                    .and_then(|path| read_folder_snapshot(path).ok())
-                    .unwrap_or_default();
-                self.last_folder_check = Instant::now();
-                self.sort_entries();
-                self.selected = None;
-                self.selected_items.clear();
-                self.selection_anchor = None;
-                self.rename_target = None;
-                self.rename_focus_pending = false;
-                self.icon_cache.clear();
-                self.error = None;
-                self.scan_warnings = warnings;
+                if self.folder.as_ref() != Some(&folder) {
+                    self.navigation_history.push(self.folder.clone());
+                }
+                self.apply_opened_folder(folder, entries, warnings);
             }
             Err(error) => {
                 self.error = Some(error);
@@ -263,7 +246,60 @@ impl MyApp {
         }
     }
 
+    fn open_folder_without_history(&mut self, folder: PathBuf) {
+        let with_sizes = self.mode == DisplayMode::Weight
+            || self.sort_criterion == SortCriterion::Weight
+            || self.grouping == GroupingCriterion::Weight;
+        match read_folder(&folder, with_sizes) {
+            Ok((entries, warnings)) => {
+                self.apply_opened_folder(folder, entries, warnings);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.scan_warnings.clear();
+            }
+        }
+    }
+
+    fn apply_opened_folder(
+        &mut self,
+        folder: PathBuf,
+        entries: Vec<FileEntry>,
+        warnings: Vec<PathBuf>,
+    ) {
+        self.folder = Some(folder);
+        self.path_text = self
+            .folder
+            .as_ref()
+            .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        self.editing_path = false;
+        self.folder_icon_path = None;
+        self.entries = entries;
+        self.folder_snapshot = self
+            .folder
+            .as_deref()
+            .and_then(|path| read_folder_snapshot(path).ok())
+            .unwrap_or_default();
+        self.last_folder_check = Instant::now();
+        self.sort_entries();
+        self.selected = None;
+        self.selected_items.clear();
+        self.selection_anchor = None;
+        self.rename_target = None;
+        self.rename_focus_pending = false;
+        self.icon_cache.clear();
+        self.error = None;
+        self.scan_warnings = warnings;
+    }
+
     fn show_this_computer(&mut self) {
+        if self.folder.is_some() {
+            self.navigation_history.push(self.folder.clone());
+        }
+        self.show_this_computer_without_history();
+    }
+
+    fn show_this_computer_without_history(&mut self) {
         self.folder = None;
         self.entries = start_page_entries();
         self.folder_snapshot.clear();
@@ -288,6 +324,14 @@ impl MyApp {
         match target {
             NavigationTarget::ThisComputer => self.show_this_computer(),
             NavigationTarget::Folder(path) => self.open_folder(path),
+        }
+    }
+
+    fn navigate_back(&mut self) {
+        match self.navigation_history.pop() {
+            Some(Some(folder)) => self.open_folder_without_history(folder),
+            Some(None) => self.show_this_computer_without_history(),
+            None => {}
         }
     }
 
@@ -858,11 +902,7 @@ impl MyApp {
         });
 
         if backspace {
-            match self.folder.as_ref().and_then(|path| path.parent()) {
-                Some(parent) => self.open_folder(parent.to_path_buf()),
-                None if self.folder.is_some() => self.show_this_computer(),
-                None => {}
-            }
+            self.navigate_back();
             return;
         }
 

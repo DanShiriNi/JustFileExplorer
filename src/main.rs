@@ -175,7 +175,7 @@ struct MyApp {
     drive_scan_pending: bool,
     shell_sender: Sender<ShellTask>,
     sidebar_width: f32,
-    sidebar_resize_start_width: Option<f32>,
+    sidebar_resize_pointer_offset: Option<f32>,
     quick_access_folders: Vec<context_menu::QuickAccessFolder>,
     quick_access_loaded: bool,
     wsl_distributions: Vec<String>,
@@ -278,7 +278,7 @@ impl MyApp {
             drive_scan_pending: false,
             shell_sender,
             sidebar_width: 250.0,
-            sidebar_resize_start_width: None,
+            sidebar_resize_pointer_offset: None,
             quick_access_folders: Vec::new(),
             quick_access_loaded: false,
             wsl_distributions: Vec::new(),
@@ -1535,7 +1535,12 @@ impl MyApp {
                     .inner_margin(egui::Margin::symmetric(10, 5)),
             )
             .show(ui, |ui| {
+                let sidebar_width = self
+                    .sidebar_width
+                    .clamp(180.0, 500.0)
+                    .min((ui.available_width() + 20.0 - 120.0).max(0.0));
                 ui.horizontal_centered(|ui| {
+                    ui.add_space((sidebar_width + 3.0 - 10.0).max(0.0));
                     let up_width = 36.0;
                     let gap = ui.spacing().item_spacing.x;
                     let path_width = (ui.available_width() - up_width - gap).max(0.0);
@@ -3189,17 +3194,22 @@ impl eframe::App for MyApp {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
                 if resize_response.drag_started() {
-                    self.sidebar_resize_start_width = Some(self.sidebar_width);
+                    self.sidebar_resize_pointer_offset = resize_response
+                        .interact_pointer_pos()
+                        .map(|pointer| sidebar_rect.max.x + 0.5 - pointer.x);
                 }
                 if resize_response.dragged() {
-                    if let Some(start_width) = self.sidebar_resize_start_width {
-                        self.sidebar_width = (start_width + resize_response.drag_delta().x)
+                    if let (Some(offset), Some(pointer)) = (
+                        self.sidebar_resize_pointer_offset,
+                        resize_response.interact_pointer_pos(),
+                    ) {
+                        self.sidebar_width = (pointer.x + offset - available_rect.min.x - 0.5)
                             .clamp(180.0, 500.0)
                             .min(max_sidebar_width);
                     }
                 }
                 if resize_response.drag_stopped() {
-                    self.sidebar_resize_start_width = None;
+                    self.sidebar_resize_pointer_offset = None;
                 }
                 let content_min = egui::pos2(resize_rect.max.x, available_rect.min.y);
                 let content_rect = Rect::from_min_max(content_min, available_rect.max);

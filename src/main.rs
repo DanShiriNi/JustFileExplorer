@@ -228,7 +228,9 @@ impl MyApp {
                 let result = match task {
                     ShellTask::SidebarIcon(path) => BackgroundResult::SidebarIcon(
                         path.clone(),
-                        load_custom_folder_icon(&path).or_else(|| load_shell_icon(&path)),
+                        load_sidebar_shell_icon(&path)
+                            .or_else(|| load_custom_folder_icon(&path))
+                            .or_else(|| load_shell_icon(&path)),
                     ),
                     ShellTask::QuickAccess => {
                         BackgroundResult::QuickAccess(context_menu::list_quick_access_folders())
@@ -438,7 +440,6 @@ impl MyApp {
         self.selection_anchor = None;
         self.rename_target = None;
         self.rename_focus_pending = false;
-        self.icon_cache.clear();
         self.error = None;
         self.scan_warnings = warnings;
     }
@@ -4563,6 +4564,38 @@ fn load_shell_icon(path: &Path) -> Option<egui::ColorImage> {
 }
 
 #[cfg(windows)]
+fn load_sidebar_shell_icon(path: &Path) -> Option<egui::ColorImage> {
+    use std::{mem::size_of, os::windows::ffi::OsStrExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+            UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON},
+        },
+    };
+
+    let wide_path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        let mut shell_info = SHFILEINFOW::default();
+        let result = SHGetFileInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shell_info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        );
+        if result == 0 || shell_info.hIcon.is_invalid() {
+            return None;
+        }
+        hicon_to_image(shell_info.hIcon)
+    }
+}
+
+#[cfg(windows)]
 fn load_custom_folder_icon(path: &Path) -> Option<egui::ColorImage> {
     use std::{fs, os::windows::ffi::OsStrExt};
     use windows::{
@@ -4910,6 +4943,11 @@ fn load_shell_image(path: &Path, icon_only: bool) -> Option<egui::ColorImage> {
 
 #[cfg(not(windows))]
 fn load_shell_icon(_path: &Path) -> Option<egui::ColorImage> {
+    None
+}
+
+#[cfg(not(windows))]
+fn load_sidebar_shell_icon(_path: &Path) -> Option<egui::ColorImage> {
     None
 }
 

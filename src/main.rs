@@ -678,6 +678,12 @@ impl MyApp {
         self.sync_active_tab();
     }
 
+    fn sync_focused_tab(&mut self) {
+        if let Some(tab_id) = self.selected_tab_in_pane(self.focused_pane_id) {
+            self.activate_tab(tab_id);
+        }
+    }
+
     fn add_tab(&mut self, pane_id: u64) {
         self.sync_active_tab();
         let source_tab = self
@@ -3644,6 +3650,7 @@ impl eframe::App for MyApp {
         self.convert_size_units = self.convert_size_units_shared.load(Ordering::Relaxed);
         self.poll_background_results(&ctx);
         self.process_tab_transfers(&ctx);
+        self.sync_focused_tab();
         self.show_settings_window(&ctx);
         self.handle_file_navigation_keys(ui);
         let (egui_copy, egui_cut, egui_paste) = ui.input(|input| {
@@ -3999,7 +4006,6 @@ impl MyApp {
                     .or_else(|| tabs.first().copied());
                 if let Some(tab_id) = selected {
                     *selected_tab = Some(tab_id);
-                    self.activate_tab(tab_id);
                 }
                 self.refresh_folder_icon(ui.ctx());
                 let header_height = TAB_BAR_HEIGHT.min(rect.height());

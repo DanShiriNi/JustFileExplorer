@@ -736,9 +736,11 @@ struct MyApp {
     file_info_visible: bool,
     file_info_visible_shared: Arc<AtomicBool>,
     convert_size_units: bool,
+    calculate_folder_sizes: bool,
     settings_open: bool,
     settings_open_shared: Arc<AtomicBool>,
     convert_size_units_shared: Arc<AtomicBool>,
+    calculate_folder_sizes_shared: Arc<AtomicBool>,
     quick_access_folders: Vec<context_menu::QuickAccessFolder>,
     quick_access_loaded: bool,
     wsl_distributions: Vec<String>,
@@ -894,9 +896,11 @@ impl MyApp {
             file_info_visible: false,
             file_info_visible_shared: Arc::new(AtomicBool::new(false)),
             convert_size_units: true,
+            calculate_folder_sizes: false,
             settings_open: false,
             settings_open_shared: Arc::new(AtomicBool::new(false)),
             convert_size_units_shared: Arc::new(AtomicBool::new(true)),
+            calculate_folder_sizes_shared: Arc::new(AtomicBool::new(false)),
             quick_access_folders: Vec::new(),
             quick_access_loaded: false,
             wsl_distributions: Vec::new(),
@@ -1196,10 +1200,7 @@ impl MyApp {
     }
 
     fn open_folder(&mut self, folder: PathBuf) {
-        let with_sizes = self.mode == DisplayMode::Weight
-            || self.sort_criterion == SortCriterion::Weight
-            || self.grouping == GroupingCriterion::Weight;
-        match read_folder(&folder, with_sizes) {
+        match read_folder(&folder, self.calculate_folder_sizes) {
             Ok((entries, warnings)) => {
                 if self.folder.as_ref() != Some(&folder) {
                     self.navigation_history.push(self.folder.clone());
@@ -1214,10 +1215,7 @@ impl MyApp {
     }
 
     fn open_folder_without_history(&mut self, folder: PathBuf) {
-        let with_sizes = self.mode == DisplayMode::Weight
-            || self.sort_criterion == SortCriterion::Weight
-            || self.grouping == GroupingCriterion::Weight;
-        match read_folder(&folder, with_sizes) {
+        match read_folder(&folder, self.calculate_folder_sizes) {
             Ok((entries, warnings)) => {
                 self.apply_opened_folder(folder, entries, warnings);
             }
@@ -4029,6 +4027,13 @@ impl eframe::App for MyApp {
         self.settings_open = self.settings_open_shared.load(Ordering::Relaxed);
         self.file_info_visible = self.file_info_visible_shared.load(Ordering::Relaxed);
         self.convert_size_units = self.convert_size_units_shared.load(Ordering::Relaxed);
+        let calculate_folder_sizes = self.calculate_folder_sizes_shared.load(Ordering::Relaxed);
+        if calculate_folder_sizes != self.calculate_folder_sizes {
+            self.calculate_folder_sizes = calculate_folder_sizes;
+            if let Some(folder) = self.folder.clone() {
+                self.open_folder(folder);
+            }
+        }
         self.poll_background_results(&ctx);
         self.process_tab_transfers(&ctx);
         self.sync_focused_tab();
@@ -5353,10 +5358,11 @@ impl MyApp {
         let settings_open = Arc::clone(&self.settings_open_shared);
         let file_info_visible = Arc::clone(&self.file_info_visible_shared);
         let convert_size_units = Arc::clone(&self.convert_size_units_shared);
+        let calculate_folder_sizes = Arc::clone(&self.calculate_folder_sizes_shared);
         let viewport = egui::ViewportBuilder::default()
             .with_title("Настройки")
-            .with_inner_size([360.0, 220.0])
-            .with_min_inner_size([360.0, 220.0])
+            .with_inner_size([360.0, 250.0])
+            .with_min_inner_size([360.0, 250.0])
             .with_resizable(false);
 
         ctx.show_viewport_deferred(
@@ -5389,6 +5395,13 @@ impl MyApp {
                             .changed()
                         {
                             file_info_visible.store(show_file_info, Ordering::Relaxed);
+                        }
+                        let mut calculate_folders = calculate_folder_sizes.load(Ordering::Relaxed);
+                        if ui
+                            .checkbox(&mut calculate_folders, "Просчитывать вес папок")
+                            .changed()
+                        {
+                            calculate_folder_sizes.store(calculate_folders, Ordering::Relaxed);
                         }
                     });
             },
@@ -5708,7 +5721,10 @@ fn read_folder_snapshot(folder: &Path) -> Result<Vec<FolderSnapshotEntry>, Strin
     Ok(entries)
 }
 
-fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<PathBuf>), String> {
+fn read_folder(
+    folder: &Path,
+    calculate_folder_sizes: bool,
+) -> Result<(Vec<FileEntry>, Vec<PathBuf>), String> {
     let directory = std::fs::read_dir(folder)
         .map_err(|error| format!("Не удалось прочитать папку {}: {error}", folder.display()))?;
     let mut entries = Vec::new();
@@ -5744,14 +5760,14 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
         let modified = metadata
             .as_ref()
             .and_then(|metadata| metadata.modified().ok());
-        let size = if with_sizes && !is_dir {
-            match metadata {
-                Some(metadata) => Some(metadata.len()),
-                None => {
+        let size = if !is_dir {
+            metadata
+                .as_ref()
+                .map(|metadata| metadata.len())
+                .or_else(|| {
                     warnings.push(path.clone());
                     None
-                }
-            }
+                })
         } else {
             None
         };
@@ -5766,7 +5782,7 @@ fn read_folder(folder: &Path, with_sizes: bool) -> Result<(Vec<FileEntry>, Vec<P
             is_hidden,
         });
     }
-    if with_sizes {
+    if calculate_folder_sizes {
         let directories = entries
             .iter()
             .enumerate()
@@ -7429,7 +7445,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_sizes_are_only_loaded_for_weight_mode() {
+    fn file_sizes_are_loaded_without_folder_size_calculation() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after UNIX epoch")
@@ -7446,7 +7462,20 @@ mod tests {
         let (entries, warnings) =
             read_folder(&folder, false).expect("temporary folder should be readable");
         assert!(warnings.is_empty());
-        assert!(entries.iter().all(|entry| entry.size.is_none()));
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.name == "file.txt")
+                .and_then(|entry| entry.size),
+            Some(5)
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.name == "nested")
+                .and_then(|entry| entry.size),
+            None
+        );
 
         let (entries, warnings) =
             read_folder(&folder, true).expect("temporary folder should be readable");

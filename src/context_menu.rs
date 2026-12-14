@@ -43,6 +43,14 @@ pub(crate) enum Action {
     Refresh,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuSelection {
+    pub(crate) view: ViewMode,
+    pub(crate) sort_criterion: SortCriterion,
+    pub(crate) sort_direction: SortDirection,
+    pub(crate) grouping: GroupingCriterion,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct QuickAccessFolder {
     pub(crate) name: String,
@@ -53,36 +61,48 @@ pub(crate) struct QuickAccessFolder {
 mod windows;
 
 #[cfg(target_os = "windows")]
-pub(crate) fn show_item(path: &Path) -> Result<Option<Action>, String> {
-    windows::show_item(path)
+pub(crate) fn show_item(path: &Path, selection: MenuSelection) -> Result<Option<Action>, String> {
+    windows::show_item(path, selection)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn show_item(_path: &Path) -> Result<Option<Action>, String> {
+pub(crate) fn show_item(_path: &Path, _selection: MenuSelection) -> Result<Option<Action>, String> {
     Err(String::from(
         "Нативные контекстные меню доступны только в Windows.",
     ))
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn show_folder_background(path: &Path) -> Result<Option<Action>, String> {
-    windows::show_folder_background(path)
+pub(crate) fn show_folder_background(
+    path: &Path,
+    selection: MenuSelection,
+) -> Result<Option<Action>, String> {
+    windows::show_folder_background(path, selection)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn show_folder_background(_path: &Path) -> Result<Option<Action>, String> {
+pub(crate) fn show_folder_background(
+    _path: &Path,
+    _selection: MenuSelection,
+) -> Result<Option<Action>, String> {
     Err(String::from(
         "Нативные контекстные меню доступны только в Windows.",
     ))
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn show_shell_item(parsing_name: &str) -> Result<Option<Action>, String> {
-    windows::show_shell_item(parsing_name)
+pub(crate) fn show_shell_item(
+    parsing_name: &str,
+    selection: MenuSelection,
+) -> Result<Option<Action>, String> {
+    windows::show_shell_item(parsing_name, selection)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn show_shell_item(_parsing_name: &str) -> Result<Option<Action>, String> {
+pub(crate) fn show_shell_item(
+    _parsing_name: &str,
+    _selection: MenuSelection,
+) -> Result<Option<Action>, String> {
     Err(String::from(
         "Нативные контекстные меню доступны только в Windows.",
     ))

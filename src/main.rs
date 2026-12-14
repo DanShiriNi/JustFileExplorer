@@ -263,15 +263,51 @@ impl MyApp {
         }
     }
 
+    fn context_menu_selection(&self) -> context_menu::MenuSelection {
+        let view = match self.mode {
+            DisplayMode::List => context_menu::ViewMode::List,
+            DisplayMode::SmallIcons => context_menu::ViewMode::SmallIcons,
+            DisplayMode::MediumIcons => context_menu::ViewMode::MediumIcons,
+            DisplayMode::LargeIcons => context_menu::ViewMode::LargeIcons,
+            DisplayMode::HugeIcons => context_menu::ViewMode::HugeIcons,
+            DisplayMode::Weight => context_menu::ViewMode::Weight,
+        };
+        let sort_criterion = match self.sort_criterion {
+            SortCriterion::Name => context_menu::SortCriterion::Name,
+            SortCriterion::Created => context_menu::SortCriterion::Created,
+            SortCriterion::Modified => context_menu::SortCriterion::Modified,
+            SortCriterion::FileType => context_menu::SortCriterion::FileType,
+            SortCriterion::Weight => context_menu::SortCriterion::Weight,
+        };
+        let sort_direction = match self.sort_direction {
+            SortDirection::Ascending => context_menu::SortDirection::Ascending,
+            SortDirection::Descending => context_menu::SortDirection::Descending,
+        };
+        let grouping = match self.grouping {
+            GroupingCriterion::None => context_menu::GroupingCriterion::None,
+            GroupingCriterion::Name => context_menu::GroupingCriterion::Name,
+            GroupingCriterion::FileType => context_menu::GroupingCriterion::FileType,
+            GroupingCriterion::Weight => context_menu::GroupingCriterion::Weight,
+        };
+        context_menu::MenuSelection {
+            view,
+            sort_criterion,
+            sort_direction,
+            grouping,
+        }
+    }
+
     fn show_item_context_menu(&mut self, path: PathBuf) {
-        match context_menu::show_item(&path) {
+        let selection = self.context_menu_selection();
+        match context_menu::show_item(&path, selection) {
             Ok(action) => self.handle_context_menu_action(action, Some(path)),
             Err(error) => self.error = Some(error),
         }
     }
 
     fn show_folder_background_context_menu(&mut self, path: PathBuf) {
-        match context_menu::show_folder_background(&path) {
+        let selection = self.context_menu_selection();
+        match context_menu::show_folder_background(&path, selection) {
             Ok(action) => self.handle_context_menu_action(action, None),
             Err(error) => self.error = Some(error),
         }

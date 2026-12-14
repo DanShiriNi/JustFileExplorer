@@ -14,15 +14,16 @@ use windows::{
                 Common::ITEMIDLIST, DefSubclassProc, IContextMenu, IContextMenu2, IEnumIDList,
                 IShellFolder, IShellItem, IShellView, RemoveWindowSubclass, SHBindToObject,
                 SHBindToParent, SHCreateItemWithParent, SHGetDesktopFolder, SHParseDisplayName,
-                SetWindowSubclass, CMF_CANRENAME, CMF_NORMAL, CMINVOKECOMMANDINFO, SHCONTF_FOLDERS,
-                SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SVGIO_BACKGROUND,
+                SetWindowSubclass, CMF_CANRENAME, CMF_NORMAL, CMINVOKECOMMANDINFO,
+                CMINVOKECOMMANDINFOEX, SHCONTF_FOLDERS, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+                SVGIO_BACKGROUND,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetCursorPos,
                 GetForegroundWindow, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
                 InsertMenuW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HMENU,
-                MF_BYPOSITION, MF_POPUP, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
-                WM_INITMENUPOPUP, WM_MEASUREITEM, WM_NULL,
+                MF_BYPOSITION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_NULL,
             },
         },
     },
@@ -30,6 +31,7 @@ use windows::{
 
 const MENU_SUBCLASS_ID: usize = 1;
 const APP_COMMAND_COUNT: u32 = 17;
+const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
 
 struct ComApartment;
 
@@ -50,25 +52,29 @@ impl Drop for ComApartment {
     }
 }
 
-pub(super) fn show_item(path: &Path) -> Result<Option<crate::context_menu::Action>, String> {
+pub(super) fn show_item(
+    path: &Path,
+    selection: crate::context_menu::MenuSelection,
+) -> Result<Option<crate::context_menu::Action>, String> {
     let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let allow_rename = path.file_name().is_some() && path.parent().is_some();
     with_com(|| unsafe {
         let item_pidl = parse_display_name(PCWSTR(wide_path.as_ptr()))
             .map_err(|error| format!("Не удалось открыть путь «{}»: {error}", path.display()))?;
-        show_item_pidl(&item_pidl, allow_rename)
+        show_item_pidl(&item_pidl, allow_rename, path.parent(), selection)
     })
 }
 
 pub(super) fn show_shell_item(
     parsing_name: &str,
+    selection: crate::context_menu::MenuSelection,
 ) -> Result<Option<crate::context_menu::Action>, String> {
     let wide_name: Vec<u16> = parsing_name.encode_utf16().chain(Some(0)).collect();
     with_com(|| unsafe {
         let item_pidl = parse_display_name(PCWSTR(wide_name.as_ptr())).map_err(|error| {
             format!("Не удалось открыть элемент оболочки «{parsing_name}»: {error}")
         })?;
-        show_item_pidl(&item_pidl, false)
+        show_item_pidl(&item_pidl, false, None, selection)
     })
 }
 
@@ -159,6 +165,7 @@ unsafe fn shell_item_display_name(
 
 pub(super) fn show_folder_background(
     path: &Path,
+    selection: crate::context_menu::MenuSelection,
 ) -> Result<Option<crate::context_menu::Action>, String> {
     let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     with_com(|| unsafe {
@@ -174,7 +181,12 @@ pub(super) fn show_folder_background(
         let context_menu = shell_view
             .GetItemObject::<IContextMenu>(SVGIO_BACKGROUND)
             .map_err(|error| format!("Не удалось получить меню фона папки: {error}"))?;
-        show_context_menu(&context_menu, false)
+        show_context_menu(
+            &context_menu,
+            false,
+            path.is_dir().then_some(path),
+            selection,
+        )
     })
 }
 
@@ -200,6 +212,8 @@ unsafe fn parse_display_name(name: PCWSTR) -> Result<Pidl, windows::core::Error>
 unsafe fn show_item_pidl(
     item_pidl: &Pidl,
     allow_rename: bool,
+    working_dir: Option<&Path>,
+    selection: crate::context_menu::MenuSelection,
 ) -> Result<Option<crate::context_menu::Action>, String> {
     let mut child_pidl = null_mut();
     let parent = SHBindToParent::<IShellFolder>(item_pidl.0, Some(&mut child_pidl))
@@ -207,12 +221,14 @@ unsafe fn show_item_pidl(
     let context_menu = parent
         .GetUIObjectOf::<IContextMenu>(GetForegroundWindow(), &[child_pidl], None)
         .map_err(|error| format!("Не удалось получить контекстное меню: {error}"))?;
-    show_context_menu(&context_menu, allow_rename)
+    show_context_menu(&context_menu, allow_rename, working_dir, selection)
 }
 
 unsafe fn show_context_menu(
     context_menu: &IContextMenu,
     allow_rename: bool,
+    working_dir: Option<&Path>,
+    selection: crate::context_menu::MenuSelection,
 ) -> Result<Option<crate::context_menu::Action>, String> {
     let menu =
         PopupMenu(CreatePopupMenu().map_err(|error| format!("Не удалось создать меню: {error}"))?);
@@ -232,7 +248,7 @@ unsafe fn show_context_menu(
             "Не удалось добавить команды отображения и сортировки в контекстное меню.",
         ));
     }
-    append_app_submenus(menu.0, first_app_command)?;
+    append_app_submenus(menu.0, first_app_command, selection)?;
 
     let mut point = POINT::default();
     GetCursorPos(&mut point)
@@ -278,26 +294,47 @@ unsafe fn show_context_menu(
             return Ok(Some(action));
         }
 
-        let command_info = CMINVOKECOMMANDINFO {
-            cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-            fMask: 0,
+        let command_offset = command.0 as u32 - 1;
+        let working_dir_wide = working_dir.map(|directory| {
+            directory
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        });
+        let working_dir_wide = working_dir_wide
+            .as_ref()
+            .map_or(PCWSTR::null(), |directory| PCWSTR(directory.as_ptr()));
+        let command_info = CMINVOKECOMMANDINFOEX {
+            cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: CMIC_MASK_UNICODE,
             hwnd: owner,
-            lpVerb: PCSTR((command.0 as u32 - 1) as *const u8),
+            lpVerb: PCSTR(command_offset as *const u8),
             lpParameters: PCSTR(null()),
             lpDirectory: PCSTR(null()),
             nShow: 1,
             dwHotKey: 0,
             hIcon: Default::default(),
+            lpTitle: PCSTR(null()),
+            lpVerbW: PCWSTR(command_offset as *const u16),
+            lpParametersW: PCWSTR(null()),
+            lpDirectoryW: working_dir_wide,
+            lpTitleW: PCWSTR(null()),
+            ptInvoke: POINT::default(),
         };
         context_menu
-            .InvokeCommand(&command_info as *const _)
+            .InvokeCommand(&command_info as *const _ as *const CMINVOKECOMMANDINFO)
             .map_err(|error| format!("Не удалось выполнить команду меню: {error}"))?;
     }
 
     Ok(None)
 }
 
-unsafe fn append_app_submenus(menu: HMENU, first_command: u32) -> Result<(), String> {
+unsafe fn append_app_submenus(
+    menu: HMENU,
+    first_command: u32,
+    selection: crate::context_menu::MenuSelection,
+) -> Result<(), String> {
     let view_menu = CreatePopupMenu()
         .map_err(|error| format!("Не удалось создать меню отображения: {error}"))?;
     let sort_menu = match CreatePopupMenu() {
@@ -330,8 +367,8 @@ unsafe fn append_app_submenus(menu: HMENU, first_command: u32) -> Result<(), Str
         ("Дата изменения", 8),
         ("Тип файла", 9),
         ("Вес", 10),
-        ("По возрастанию", 11),
-        ("По убыванию", 12),
+        ("А–Я", 11),
+        ("Я–А", 12),
     ];
     let grouping_items = [
         ("Без группировки", 13),
@@ -341,7 +378,18 @@ unsafe fn append_app_submenus(menu: HMENU, first_command: u32) -> Result<(), Str
     ];
 
     for (label, offset) in view_items {
-        if let Err(error) = append_labeled_command(view_menu, label, first_command + offset) {
+        let checked = matches!(
+            (offset, selection.view),
+            (0, crate::context_menu::ViewMode::List)
+                | (1, crate::context_menu::ViewMode::SmallIcons)
+                | (2, crate::context_menu::ViewMode::MediumIcons)
+                | (3, crate::context_menu::ViewMode::LargeIcons)
+                | (4, crate::context_menu::ViewMode::HugeIcons)
+                | (5, crate::context_menu::ViewMode::Weight)
+        );
+        if let Err(error) =
+            append_labeled_command(view_menu, label, first_command + offset, checked)
+        {
             let _ = DestroyMenu(view_menu);
             let _ = DestroyMenu(sort_menu);
             let _ = DestroyMenu(grouping_menu);
@@ -349,15 +397,48 @@ unsafe fn append_app_submenus(menu: HMENU, first_command: u32) -> Result<(), Str
         }
     }
     for (label, offset) in sort_items {
-        if let Err(error) = append_labeled_command(sort_menu, label, first_command + offset) {
+        let checked = matches!(
+            (offset, selection.sort_criterion, selection.sort_direction),
+            (6, crate::context_menu::SortCriterion::Name, _)
+                | (7, crate::context_menu::SortCriterion::Created, _)
+                | (8, crate::context_menu::SortCriterion::Modified, _)
+                | (9, crate::context_menu::SortCriterion::FileType, _)
+                | (10, crate::context_menu::SortCriterion::Weight, _)
+                | (11, _, crate::context_menu::SortDirection::Ascending)
+                | (12, _, crate::context_menu::SortDirection::Descending)
+        );
+        if let Err(error) =
+            append_labeled_command(sort_menu, label, first_command + offset, checked)
+        {
             let _ = DestroyMenu(view_menu);
             let _ = DestroyMenu(sort_menu);
             let _ = DestroyMenu(grouping_menu);
             return Err(error);
         }
+        if offset == 10 {
+            if let Err(error) =
+                AppendMenuW(sort_menu, MF_SEPARATOR, 0, PCWSTR(null())).map_err(|error| {
+                    format!("Не удалось добавить разделитель в меню сортировки: {error}")
+                })
+            {
+                let _ = DestroyMenu(view_menu);
+                let _ = DestroyMenu(sort_menu);
+                let _ = DestroyMenu(grouping_menu);
+                return Err(error);
+            }
+        }
     }
     for (label, offset) in grouping_items {
-        if let Err(error) = append_labeled_command(grouping_menu, label, first_command + offset) {
+        let checked = matches!(
+            (offset, selection.grouping),
+            (13, crate::context_menu::GroupingCriterion::None)
+                | (14, crate::context_menu::GroupingCriterion::Name)
+                | (15, crate::context_menu::GroupingCriterion::FileType)
+                | (16, crate::context_menu::GroupingCriterion::Weight)
+        );
+        if let Err(error) =
+            append_labeled_command(grouping_menu, label, first_command + offset, checked)
+        {
             let _ = DestroyMenu(view_menu);
             let _ = DestroyMenu(sort_menu);
             let _ = DestroyMenu(grouping_menu);
@@ -401,9 +482,20 @@ unsafe fn append_app_submenus(menu: HMENU, first_command: u32) -> Result<(), Str
     Ok(())
 }
 
-unsafe fn append_labeled_command(menu: HMENU, label: &str, command: u32) -> Result<(), String> {
+unsafe fn append_labeled_command(
+    menu: HMENU,
+    label: &str,
+    command: u32,
+    checked: bool,
+) -> Result<(), String> {
     let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
-    AppendMenuW(menu, MF_STRING, command as usize, PCWSTR(label.as_ptr()))
+    let flags = MF_STRING
+        | if checked {
+            MF_CHECKED
+        } else {
+            Default::default()
+        };
+    AppendMenuW(menu, flags, command as usize, PCWSTR(label.as_ptr()))
         .map_err(|error| format!("Не удалось добавить пункт контекстного меню: {error}"))
 }
 

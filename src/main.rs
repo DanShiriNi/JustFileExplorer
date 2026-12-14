@@ -301,6 +301,24 @@ impl PaneNode {
         }
     }
 
+    fn reorder_tab(&mut self, pane_id: u64, tab_id: u64, index: usize) -> bool {
+        match self {
+            Self::Leaf { id, tabs, .. } if *id == pane_id => {
+                let Some(current_index) = tabs.iter().position(|id| *id == tab_id) else {
+                    return false;
+                };
+                let tab = tabs.remove(current_index);
+                tabs.insert(index.min(tabs.len()), tab);
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.reorder_tab(pane_id, tab_id, index)
+                    || second.reorder_tab(pane_id, tab_id, index)
+            }
+        }
+    }
+
     fn select_tab(&mut self, pane_id: u64, tab_id: u64) {
         match self {
             Self::Leaf {
@@ -439,6 +457,7 @@ struct MyApp {
     focused_pane_id: u64,
     pane_rects: Vec<(u64, Rect)>,
     pane_header_rects: Vec<(u64, Rect)>,
+    pane_tab_rects: Vec<(u64, u64, Rect)>,
     window_id: u64,
     ipc: Option<IpcBus>,
     ipc_error: Option<String>,
@@ -581,6 +600,7 @@ impl MyApp {
             focused_pane_id: initial_pane_id,
             pane_rects: Vec::new(),
             pane_header_rects: Vec::new(),
+            pane_tab_rects: Vec::new(),
             window_id: unique_id(),
             ipc,
             ipc_error,
@@ -764,6 +784,14 @@ impl MyApp {
         self.pane_root.add_tab(target_pane, tab_id);
         self.focused_pane_id = target_pane;
         self.activate_tab(tab_id);
+    }
+
+    fn reorder_tab_in_pane(&mut self, pane_id: u64, tab_id: u64, index: usize) {
+        if self.pane_root.reorder_tab(pane_id, tab_id, index) {
+            self.pane_root.select_tab(pane_id, tab_id);
+            self.focused_pane_id = pane_id;
+            self.activate_tab(tab_id);
+        }
     }
 
     fn split_tab_into_pane(
@@ -3857,6 +3885,7 @@ impl eframe::App for MyApp {
                 );
                 self.pane_rects.clear();
                 self.pane_header_rects.clear();
+                self.pane_tab_rects.clear();
                 let mut panes = std::mem::replace(
                     &mut self.pane_root,
                     PaneNode::leaf(unique_id(), self.active_tab_id),
@@ -4053,6 +4082,7 @@ impl MyApp {
                                             Vec2::new(width, tab_height),
                                             Sense::click_and_drag(),
                                         );
+                                        self.pane_tab_rects.push((*id, tab_id, tab_rect));
                                         let is_selected = Some(tab_id) == *selected_tab;
                                         ui.painter().rect_filled(
                                             tab_rect,
@@ -4377,7 +4407,7 @@ impl MyApp {
                                     (cursor[0] - window_rect[0]) as f32 / ppp,
                                     (cursor[1] - window_rect[1]) as f32 / ppp,
                                 );
-                                local_drop = Some((drag.tab.id, local));
+                                local_drop = Some((drag.tab.id, drag.source_pane, local));
                             }
                         }
                     } else if now.saturating_sub(drag.updated_at) > IPC_STALE_TIMEOUT_MS {
@@ -4405,14 +4435,27 @@ impl MyApp {
         if let Some(tab_id) = remove_local {
             self.remove_transferred_tab(tab_id);
         }
-        if let Some((tab_id, local_pos)) = local_drop {
+        if let Some((tab_id, source_pane, local_pos)) = local_drop {
             if let Some(pane_id) = self
                 .pane_header_rects
                 .iter()
                 .find(|(_, rect)| rect.contains(local_pos))
                 .map(|(pane_id, _)| *pane_id)
             {
-                self.move_tab_to_pane(tab_id, pane_id);
+                if pane_id == source_pane {
+                    let mut insertion_index = 0;
+                    for (rect_pane_id, other_tab_id, rect) in &self.pane_tab_rects {
+                        if *rect_pane_id == pane_id
+                            && *other_tab_id != tab_id
+                            && local_pos.x >= rect.center().x
+                        {
+                            insertion_index += 1;
+                        }
+                    }
+                    self.reorder_tab_in_pane(pane_id, tab_id, insertion_index);
+                } else {
+                    self.move_tab_to_pane(tab_id, pane_id);
+                }
             } else if let Some((pane_id, rect)) = self
                 .pane_rects
                 .iter()
@@ -6457,6 +6500,25 @@ mod tests {
 
         assert_eq!(panes.first_leaf_id(), Some(2));
         assert_eq!(panes.pane_for_tab(11), Some(2));
+    }
+
+    #[test]
+    fn reordering_a_tab_changes_only_its_position_in_the_pane() {
+        let mut panes = PaneNode::leaf(1, 10);
+        assert!(panes.add_tab(1, 11));
+        assert!(panes.add_tab(1, 12));
+
+        assert!(panes.reorder_tab(1, 10, 1));
+
+        match panes {
+            PaneNode::Leaf {
+                tabs, selected_tab, ..
+            } => {
+                assert_eq!(tabs, vec![11, 10, 12]);
+                assert_eq!(selected_tab, Some(12));
+            }
+            PaneNode::Split { .. } => panic!("expected a single pane"),
+        }
     }
 
     #[test]

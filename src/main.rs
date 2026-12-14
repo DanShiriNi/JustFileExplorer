@@ -15,6 +15,7 @@ const TITLE_BAR_HEIGHT: f32 = 32.0;
 const WINDOW_BUTTON_WIDTH: f32 = 32.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
 const RESIZE_CORNER_SIZE: f32 = 2.0;
+const CONVERT_SIZE_UNITS: bool = true;
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" {
@@ -1544,6 +1545,77 @@ impl MyApp {
         let rename_target = self.rename_target.clone();
         let mut confirm_rename = false;
         let mut cancel_rename = false;
+        let header_width = ui.available_width();
+        let header_rect = ui
+            .allocate_exact_size(Vec2::new(header_width, 32.0), Sense::hover())
+            .0;
+        ui.painter()
+            .rect_filled(header_rect, 0.0, Color32::from_rgb(24, 28, 38));
+        ui.painter().line_segment(
+            [header_rect.left_bottom(), header_rect.right_bottom()],
+            (1.0, Color32::from_gray(70)),
+        );
+
+        let fractions = [0.46, 0.22, 0.16, 0.16];
+        let headers = [
+            (SortCriterion::Name, "Имя"),
+            (SortCriterion::Modified, "Дата изменения"),
+            (SortCriterion::FileType, "Тип"),
+            (SortCriterion::Weight, "Размер"),
+        ];
+        let mut x = header_rect.left();
+        for (index, (criterion, title)) in headers.iter().enumerate() {
+            let width = header_width * fractions[index];
+            let rect = Rect::from_min_size(
+                egui::pos2(x, header_rect.top()),
+                Vec2::new(width, header_rect.height()),
+            );
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id(("list_header", index)),
+                Sense::click(),
+            );
+            if response.hovered() {
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgb(34, 40, 54));
+            }
+            let text = (*title).to_owned();
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 4.0))),
+                |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(text);
+                    });
+                },
+            );
+            if self.sort_criterion == *criterion {
+                paint_list_sort_arrow(ui, rect, self.sort_direction);
+            }
+            if index < headers.len() - 1 {
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.right(), rect.top() + 5.0),
+                        egui::pos2(rect.right(), rect.bottom() - 5.0),
+                    ],
+                    (1.0, Color32::from_gray(75)),
+                );
+            }
+            if response.clicked() {
+                if self.sort_criterion == *criterion {
+                    let direction = match self.sort_direction {
+                        SortDirection::Ascending => SortDirection::Descending,
+                        SortDirection::Descending => SortDirection::Ascending,
+                    };
+                    self.set_sort_direction(direction);
+                } else {
+                    self.set_sort_criterion(*criterion);
+                    self.sort_direction = SortDirection::Ascending;
+                    self.sort_entries();
+                }
+            }
+            x += width;
+        }
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1573,6 +1645,8 @@ impl MyApp {
                                     20.0,
                                     false,
                                 );
+                                let row_width = rect.width();
+                                let name_width = row_width * 0.46 - 28.0;
                                 let (confirm, cancel) = show_entry_name(
                                     ui,
                                     &entry.path,
@@ -1581,10 +1655,36 @@ impl MyApp {
                                     &mut self.rename_name,
                                     &mut self.rename_focus_pending,
                                     egui::Align::Min,
-                                    [ui.available_width(), 24.0],
+                                    [name_width.max(40.0), 24.0],
                                 );
                                 confirm_rename |= confirm;
                                 cancel_rename |= cancel;
+
+                                let base_x = rect.left();
+                                ui.painter().text(
+                                    egui::pos2(base_x + row_width * 0.46 + 8.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    format_modified_time(entry.modified),
+                                    egui::FontId::proportional(13.0),
+                                    egui::Color32::GRAY,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(base_x + row_width * 0.68 + 8.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    format_file_type(&entry),
+                                    egui::FontId::proportional(13.0),
+                                    egui::Color32::GRAY,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(base_x + row_width - 8.0, rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    entry
+                                        .size
+                                        .map(format_size)
+                                        .unwrap_or_else(|| String::from("-")),
+                                    egui::FontId::proportional(13.0),
+                                    egui::Color32::GRAY,
+                                );
                             });
                         },
                     );
@@ -3209,8 +3309,73 @@ fn paint_group_label(ui: &egui::Ui, rect: Rect, entry: &FileEntry, grouping: Gro
     );
 }
 
+fn paint_list_sort_arrow(ui: &egui::Ui, rect: Rect, direction: SortDirection) {
+    let center = egui::pos2(rect.right() - 12.0, rect.center().y);
+    let points = match direction {
+        SortDirection::Ascending => vec![
+            egui::pos2(center.x - 4.0, center.y + 3.0),
+            egui::pos2(center.x, center.y - 4.0),
+            egui::pos2(center.x + 4.0, center.y + 3.0),
+        ],
+        SortDirection::Descending => vec![
+            egui::pos2(center.x - 4.0, center.y - 3.0),
+            egui::pos2(center.x, center.y + 4.0),
+            egui::pos2(center.x + 4.0, center.y - 3.0),
+        ],
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        Color32::LIGHT_GRAY,
+        egui::Stroke::NONE,
+    ));
+}
+
+fn format_file_type(entry: &FileEntry) -> String {
+    if entry.is_dir {
+        return String::from("Папка");
+    }
+    entry
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| extension.to_uppercase())
+        .unwrap_or_else(|| String::from("Файл"))
+}
+
+fn format_modified_time(time: Option<SystemTime>) -> String {
+    let Some(time) = time else {
+        return String::from("-");
+    };
+    let Ok(duration) = time.duration_since(SystemTime::UNIX_EPOCH) else {
+        return String::from("-");
+    };
+    let seconds = duration.as_secs() as i64;
+    let days = seconds.div_euclid(86400);
+    let seconds_of_day = seconds.rem_euclid(86400);
+
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    format!("{day:02}.{month:02}.{year:04} {hour:02}:{minute:02}")
+}
+
 fn format_size(size: u64) -> String {
-    const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
+    if !CONVERT_SIZE_UNITS {
+        return format!("{size} Б");
+    }
+    const UNITS: [&str; 6] = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"];
     let mut value = size as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {

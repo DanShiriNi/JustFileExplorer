@@ -243,12 +243,29 @@ impl MyApp {
     }
 
     fn check_folder_changes(&mut self) {
-        if self.last_folder_check.elapsed() < Duration::from_millis(500) {
+        let check_interval = if self.folder.is_some() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
+        if self.last_folder_check.elapsed() < check_interval {
             return;
         }
         self.last_folder_check = Instant::now();
 
         let Some(folder) = self.folder.clone() else {
+            let entries = start_page_entries();
+            if start_page_entries_changed(&self.entries, &entries) {
+                self.entries = entries;
+                self.sort_entries();
+                let selected = self.selected.take();
+                self.selected = selected.filter(|selected| {
+                    self.entries
+                        .iter()
+                        .any(|entry| &entry.path == selected)
+                });
+                self.icon_cache.clear();
+            }
             return;
         };
         match read_folder_snapshot(&folder) {
@@ -2047,6 +2064,21 @@ fn start_page_entries() -> Vec<FileEntry> {
             })
         })
         .collect()
+}
+
+fn start_page_entries_changed(current: &[FileEntry], refreshed: &[FileEntry]) -> bool {
+    current.len() != refreshed.len()
+        || refreshed.iter().any(|fresh| {
+            current
+                .iter()
+                .find(|entry| entry.path == fresh.path)
+                .map_or(true, |entry| {
+                    entry.name != fresh.name
+                        || entry.size != fresh.size
+                        || entry.total_size != fresh.total_size
+                        || entry.is_dir != fresh.is_dir
+                })
+        })
 }
 
 #[cfg(windows)]

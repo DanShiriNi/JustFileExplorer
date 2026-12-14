@@ -58,12 +58,53 @@ pub(super) fn show_item(
     selection: crate::context_menu::MenuSelection,
 ) -> Result<Option<crate::context_menu::Action>, String> {
     let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let allow_rename = (path.file_name().is_some() && path.parent().is_some())
-        || is_drive_root(path);
+    let allow_rename =
+        (path.file_name().is_some() && path.parent().is_some()) || is_drive_root(path);
     with_com(|| unsafe {
         let item_pidl = parse_display_name(PCWSTR(wide_path.as_ptr()))
             .map_err(|error| format!("Не удалось открыть путь «{}»: {error}", path.display()))?;
         show_item_pidl(&item_pidl, allow_rename, path.parent(), selection)
+    })
+}
+
+pub(super) fn show_items(
+    paths: &[PathBuf],
+    selection: crate::context_menu::MenuSelection,
+) -> Result<Option<crate::context_menu::Action>, String> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    if paths.len() == 1 {
+        return show_item(&paths[0], selection);
+    }
+    with_com(|| unsafe {
+        let mut pidls = Vec::with_capacity(paths.len());
+        for path in paths {
+            let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            pidls.push(
+                parse_display_name(PCWSTR(wide_path.as_ptr())).map_err(|error| {
+                    format!("Не удалось открыть путь «{}»: {error}", path.display())
+                })?,
+            );
+        }
+
+        let mut first_child = null_mut();
+        let parent = SHBindToParent::<IShellFolder>(pidls[0].0, Some(&mut first_child))
+            .map_err(|error| format!("Не удалось получить родительскую папку: {error}"))?;
+
+        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        child_pidls.push(first_child.cast());
+        for pidl in pidls.iter().skip(1) {
+            let mut child = null_mut();
+            let _ = SHBindToParent::<IShellFolder>(pidl.0, Some(&mut child))
+                .map_err(|error| format!("Не удалось получить элемент выделения: {error}"))?;
+            child_pidls.push(child.cast());
+        }
+
+        let context_menu = parent
+            .GetUIObjectOf::<IContextMenu>(GetForegroundWindow(), &child_pidls, None)
+            .map_err(|error| format!("Не удалось получить контекстное меню: {error}"))?;
+        show_context_menu(&context_menu, false, paths[0].parent(), selection, false)
     })
 }
 
@@ -73,8 +114,7 @@ fn is_drive_root(path: &Path) -> bool {
     let components: Vec<_> = path.components().collect();
     matches!(
         components.as_slice(),
-        [Component::Prefix(_), Component::RootDir]
-            | [Component::RootDir]
+        [Component::Prefix(_), Component::RootDir] | [Component::RootDir]
     )
 }
 

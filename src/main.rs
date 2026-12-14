@@ -16,6 +16,45 @@ const WINDOW_BUTTON_WIDTH: f32 = 32.0;
 const RESIZE_BORDER_WIDTH: f32 = 1.0;
 const RESIZE_CORNER_SIZE: f32 = 2.0;
 
+#[cfg(target_os = "windows")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetForegroundWindow() -> isize;
+    fn GetWindowThreadProcessId(window: isize, process_id: *mut u32) -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn IsIconic(window: isize) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_key_down(v_key: i32) -> bool {
+    unsafe { (GetAsyncKeyState(v_key) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(target_os = "windows")]
+fn is_app_window_active() -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground == 0 || IsIconic(foreground) != 0 {
+            return false;
+        }
+        let mut foreground_process = 0;
+        GetWindowThreadProcessId(foreground, &mut foreground_process);
+        foreground_process == GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_windows_key_down(v_key: i32) -> bool {
+    let _ = v_key;
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_app_window_active() -> bool {
+    true
+}
+
+#[derive(Clone)]
 struct FileEntry {
     path: PathBuf,
     name: String,
@@ -136,6 +175,9 @@ struct MyApp {
     sort_direction: SortDirection,
     grouping: GroupingCriterion,
     selected: Option<PathBuf>,
+    selected_items: Vec<PathBuf>,
+    selection_anchor: Option<PathBuf>,
+    shift_delete_armed: bool,
     rename_target: Option<PathBuf>,
     rename_name: String,
     rename_focus_pending: bool,
@@ -161,6 +203,9 @@ impl MyApp {
             sort_direction: SortDirection::default(),
             grouping: GroupingCriterion::default(),
             selected: None,
+            selected_items: Vec::new(),
+            selection_anchor: None,
+            shift_delete_armed: false,
             rename_target: None,
             rename_name: String::new(),
             rename_focus_pending: false,
@@ -197,6 +242,8 @@ impl MyApp {
                 self.last_folder_check = Instant::now();
                 self.sort_entries();
                 self.selected = None;
+                self.selected_items.clear();
+                self.selection_anchor = None;
                 self.rename_target = None;
                 self.rename_focus_pending = false;
                 self.icon_cache.clear();
@@ -222,6 +269,8 @@ impl MyApp {
         self.folder_icon_path = None;
         self.folder_icon = None;
         self.selected = None;
+        self.selected_items.clear();
+        self.selection_anchor = None;
         self.rename_target = None;
         self.rename_focus_pending = false;
         self.icon_cache.clear();
@@ -259,11 +308,25 @@ impl MyApp {
                 self.entries = entries;
                 self.sort_entries();
                 let selected = self.selected.take();
-                self.selected = selected.filter(|selected| {
-                    self.entries
-                        .iter()
-                        .any(|entry| &entry.path == selected)
-                });
+                self.selected = selected
+                    .filter(|selected| self.entries.iter().any(|entry| &entry.path == selected));
+                self.selected_items
+                    .retain(|selected| self.entries.iter().any(|entry| &entry.path == selected));
+                if self.selected_items.is_empty() {
+                    self.selection_anchor = None;
+                } else if self
+                    .selection_anchor
+                    .as_ref()
+                    .map(|anchor| {
+                        !self
+                            .selected_items
+                            .iter()
+                            .any(|selected| selected == anchor)
+                    })
+                    .unwrap_or(true)
+                {
+                    self.selection_anchor = self.selected_items.first().cloned();
+                }
                 self.icon_cache.clear();
             }
             return;
@@ -354,9 +417,81 @@ impl MyApp {
         }
     }
 
+    fn is_selected(&self, path: &Path) -> bool {
+        self.selected_items.iter().any(|selected| selected == path)
+    }
+
+    fn select_single(&mut self, path: PathBuf) {
+        self.selected = Some(path.clone());
+        self.selected_items = vec![path.clone()];
+        self.selection_anchor = Some(path);
+    }
+
+    fn toggle_selection(&mut self, path: PathBuf) {
+        if let Some(index) = self
+            .selected_items
+            .iter()
+            .position(|selected| selected == &path)
+        {
+            self.selected_items.remove(index);
+            self.selected = self.selected_items.last().cloned();
+        } else {
+            self.selected_items.push(path.clone());
+            self.selected = Some(path.clone());
+        }
+        self.selection_anchor = self.selected.clone();
+    }
+
+    fn select_range(&mut self, path: PathBuf) {
+        let anchor = self
+            .selection_anchor
+            .clone()
+            .or_else(|| self.selected.clone())
+            .unwrap_or_else(|| path.clone());
+        let Some(anchor_index) = self.entries.iter().position(|entry| entry.path == anchor) else {
+            self.select_single(path);
+            return;
+        };
+        let Some(path_index) = self.entries.iter().position(|entry| entry.path == path) else {
+            return;
+        };
+        let (start, end) = if anchor_index <= path_index {
+            (anchor_index, path_index)
+        } else {
+            (path_index, anchor_index)
+        };
+        self.selected_items = self.entries[start..=end]
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.selected = Some(path);
+        self.selection_anchor = Some(anchor);
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_items.clear();
+        self.selection_anchor = None;
+        self.shift_delete_armed = false;
+    }
+
+    fn handle_item_click(&mut self, path: PathBuf, ui: &egui::Ui) {
+        let modifiers = ui.input(|input| input.modifiers);
+        if modifiers.shift {
+            self.select_range(path);
+        } else if modifiers.ctrl || modifiers.command {
+            self.toggle_selection(path);
+        } else {
+            self.select_single(path);
+        }
+    }
+
     fn show_item_context_menu(&mut self, path: PathBuf) {
+        if !self.is_selected(&path) {
+            self.select_single(path.clone());
+        }
         let selection = self.context_menu_selection();
-        match context_menu::show_item(&path, selection) {
+        match context_menu::show_items(&self.selected_items, selection) {
             Ok(action) => self.handle_context_menu_action(action, Some(path)),
             Err(error) => self.error = Some(error),
         }
@@ -378,6 +513,9 @@ impl MyApp {
         self.error = None;
         match action {
             Some(context_menu::Action::Rename) => {
+                if self.selected_items.len() != 1 {
+                    return;
+                }
                 if let Some(path) = path {
                     if is_drive_root(&path) {
                         self.rename_name = drive_volume_name(&path).unwrap_or_default();
@@ -402,7 +540,7 @@ impl MyApp {
                         self.open_folder(folder);
                         if self.entries.iter().any(|entry| entry.path == path) {
                             if let Some(file_name) = path.file_name() {
-                                self.selected = Some(path.clone());
+                                self.select_single(path.clone());
                                 self.rename_name = file_name.to_string_lossy().into_owned();
                                 self.rename_target = Some(path);
                                 self.rename_focus_pending = true;
@@ -474,7 +612,7 @@ impl MyApp {
                         self.entries = start_page_entries();
                         self.sort_entries();
                     }
-                    self.selected = Some(source);
+                    self.select_single(source);
                 }
                 Err(error) => {
                     self.error = Some(format!("Не удалось переименовать диск: {error}"));
@@ -526,7 +664,7 @@ impl MyApp {
         if let Some(folder) = self.folder.clone() {
             self.open_folder(folder);
             if self.entries.iter().any(|entry| entry.path == destination) {
-                self.selected = Some(destination);
+                self.select_single(destination);
             }
         }
     }
@@ -1029,6 +1167,9 @@ impl MyApp {
                 mode => self.show_icon_grid(ui, mode),
             }
         };
+        if background_response.clicked() {
+            self.clear_selection();
+        }
         if !item_context_menu_opened && background_response.secondary_clicked() {
             let background = self
                 .folder
@@ -1048,12 +1189,12 @@ impl MyApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut previous_group = None;
-                for entry in &self.entries {
-                    let group = group_key(entry, self.grouping);
+                for entry in self.entries.clone() {
+                    let group = group_key(&entry, self.grouping);
                     if self.grouping != GroupingCriterion::None
                         && previous_group.as_ref() != Some(&group)
                     {
-                        ui.heading(group_title(entry, self.grouping));
+                        ui.heading(group_title(&entry, self.grouping));
                         previous_group = Some(group);
                     }
                     let (rect, _) = ui
@@ -1063,12 +1204,7 @@ impl MyApp {
                         ui.make_persistent_id(("drive_row", &entry.path)),
                         Sense::click(),
                     );
-                    paint_item_background(
-                        ui,
-                        rect,
-                        &response,
-                        self.selected.as_ref() == Some(&entry.path),
-                    );
+                    paint_item_background(ui, rect, &response, self.is_selected(&entry.path));
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 4.0))),
                         |ui| {
@@ -1095,19 +1231,18 @@ impl MyApp {
                                     );
                                     confirm_rename |= confirm;
                                     cancel_rename |= cancel;
-                                    show_drive_usage(ui, entry);
+                                    show_drive_usage(ui, &entry);
                                 });
                             });
                         },
                     );
                     if response.secondary_clicked() {
-                        self.selected = Some(entry.path.clone());
                         context_menu_request = Some(entry.path.clone());
                     } else if response.double_clicked() {
                         self.open_entry(entry.path.clone(), entry.is_dir);
                         break;
                     } else if response.clicked() {
-                        self.selected = Some(entry.path.clone());
+                        self.handle_item_click(entry.path.clone(), ui);
                     }
                 }
             });
@@ -1141,7 +1276,7 @@ impl MyApp {
                             if index >= self.entries.len() {
                                 break;
                             }
-                            let entry = &self.entries[index];
+                            let entry = self.entries[index].clone();
                             let (rect, _) = ui.allocate_exact_size(
                                 Vec2::new(tile_width - 8.0, tile_height - 8.0),
                                 Sense::hover(),
@@ -1155,11 +1290,11 @@ impl MyApp {
                                 ui,
                                 rect,
                                 &response,
-                                self.selected.as_ref() == Some(&entry.path),
+                                self.is_selected(&entry.path),
                             );
                             let grouped_start = is_group_start(&self.entries, index, self.grouping);
                             if grouped_start {
-                                paint_group_label(ui, rect, entry, self.grouping);
+                                paint_group_label(ui, rect, &entry, self.grouping);
                             }
                             let content_rect = if grouped_start {
                                 Rect::from_min_max(
@@ -1192,17 +1327,16 @@ impl MyApp {
                                     );
                                     confirm_rename |= confirm;
                                     cancel_rename |= cancel;
-                                    show_drive_usage(ui, entry);
+                                    show_drive_usage(ui, &entry);
                                 });
                             });
                             if response.secondary_clicked() {
-                                self.selected = Some(entry.path.clone());
                                 context_menu_request = Some(entry.path.clone());
                             } else if response.double_clicked() {
                                 self.open_entry(entry.path.clone(), entry.is_dir);
                                 return;
                             } else if response.clicked() {
-                                self.selected = Some(entry.path.clone());
+                                self.handle_item_click(entry.path.clone(), ui);
                             }
                         }
                     });
@@ -1226,22 +1360,17 @@ impl MyApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut previous_group = None;
-                for entry in &self.entries {
-                    let group = group_key(entry, self.grouping);
+                for entry in self.entries.clone() {
+                    let group = group_key(&entry, self.grouping);
                     if self.grouping != GroupingCriterion::None
                         && previous_group.as_ref() != Some(&group)
                     {
-                        ui.heading(group_title(entry, self.grouping));
+                        ui.heading(group_title(&entry, self.grouping));
                         previous_group = Some(group);
                     }
                     let (rect, response) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
-                    paint_item_background(
-                        ui,
-                        rect,
-                        &response,
-                        self.selected.as_ref() == Some(&entry.path),
-                    );
+                    paint_item_background(ui, rect, &response, self.is_selected(&entry.path));
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 2.0))),
                         |ui| {
@@ -1271,13 +1400,12 @@ impl MyApp {
                         },
                     );
                     if response.secondary_clicked() {
-                        self.selected = Some(entry.path.clone());
                         context_menu_request = Some(entry.path.clone());
                     } else if response.double_clicked() {
                         self.open_entry(entry.path.clone(), entry.is_dir);
                         break;
                     } else if response.clicked() {
-                        self.selected = Some(entry.path.clone());
+                        self.handle_item_click(entry.path.clone(), ui);
                     }
                 }
             });
@@ -1310,7 +1438,7 @@ impl MyApp {
                             if index >= self.entries.len() {
                                 break;
                             }
-                            let entry = &self.entries[index];
+                            let entry = self.entries[index].clone();
                             let (rect, response) = ui.allocate_exact_size(
                                 Vec2::new(tile_width - 8.0, tile_height - 8.0),
                                 Sense::click(),
@@ -1319,11 +1447,11 @@ impl MyApp {
                                 ui,
                                 rect,
                                 &response,
-                                self.selected.as_ref() == Some(&entry.path),
+                                self.is_selected(&entry.path),
                             );
                             let grouped_start = is_group_start(&self.entries, index, self.grouping);
                             if grouped_start {
-                                paint_group_label(ui, rect, entry, self.grouping);
+                                paint_group_label(ui, rect, &entry, self.grouping);
                             }
                             let content_rect = if grouped_start {
                                 Rect::from_min_max(
@@ -1359,13 +1487,12 @@ impl MyApp {
                                 });
                             });
                             if response.secondary_clicked() {
-                                self.selected = Some(entry.path.clone());
                                 context_menu_request = Some(entry.path.clone());
                             } else if response.double_clicked() {
                                 self.open_entry(entry.path.clone(), entry.is_dir);
                                 return;
                             } else if response.clicked() {
-                                self.selected = Some(entry.path.clone());
+                                self.handle_item_click(entry.path.clone(), ui);
                             }
                         }
                     });
@@ -1389,7 +1516,7 @@ impl MyApp {
             .rect_filled(bounds, 0.0, Color32::from_rgb(22, 22, 22));
         let layouts = treemap_layout(&self.entries, bounds.shrink(2.0));
         for (index, rect) in layouts {
-            let entry = &self.entries[index];
+            let entry = self.entries[index].clone();
             let rect = rect.shrink(2.0);
             let is_renaming = rename_target.as_ref() == Some(&entry.path);
             let response = ui.interact(
@@ -1397,7 +1524,7 @@ impl MyApp {
                 ui.make_persistent_id(("weight_item", &entry.path)),
                 Sense::click(),
             );
-            let selected = self.selected.as_ref() == Some(&entry.path);
+            let selected = self.is_selected(&entry.path);
             let fill = if selected {
                 Color32::WHITE
             } else if response.hovered() {
@@ -1413,7 +1540,7 @@ impl MyApp {
                 ui.painter().with_clip_rect(rect).text(
                     rect.left_top() + Vec2::new(4.0, 3.0),
                     egui::Align2::LEFT_TOP,
-                    group_title(entry, self.grouping),
+                    group_title(&entry, self.grouping),
                     egui::FontId::proportional(10.0),
                     if selected {
                         Color32::BLACK
@@ -1505,13 +1632,12 @@ impl MyApp {
                 }
             ));
             if response.secondary_clicked() {
-                self.selected = Some(entry.path.clone());
                 context_menu_request = Some(entry.path.clone());
             } else if response.double_clicked() {
                 self.open_entry(entry.path.clone(), entry.is_dir);
                 return false;
             } else if response.clicked() {
-                self.selected = Some(entry.path.clone());
+                self.handle_item_click(entry.path.clone(), ui);
             }
         }
         ui.allocate_rect(bounds, Sense::hover());
@@ -1591,6 +1717,85 @@ fn show_entry_name(
     }
 
     (response.lost_focus(), false)
+}
+
+#[cfg(windows)]
+fn delete_items_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FO_DELETE, SHFILEOPSTRUCTW},
+    };
+
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut from = Vec::new();
+    for path in paths {
+        from.extend(path.as_os_str().encode_wide());
+        from.push(0);
+    }
+    from.push(0);
+
+    let mut operation = SHFILEOPSTRUCTW {
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR::null(),
+        wFunc: FO_DELETE,
+        fFlags: FOF_ALLOWUNDO.0 as u16,
+        ..Default::default()
+    };
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result != 0 || operation.fAnyOperationsAborted.as_bool() {
+        return Err(String::from(
+            "Не удалось переместить все выбранные элементы в корзину.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_items_permanently_native(paths: &[PathBuf]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::HWND,
+            UI::Shell::{SHFileOperationW, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW},
+        },
+    };
+
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut from = Vec::new();
+    for path in paths {
+        if is_drive_root(path) {
+            return Err(format!("Нельзя удалить диск: {}", path.display()));
+        }
+        from.extend(path.as_os_str().encode_wide());
+        from.push(0);
+    }
+    from.push(0);
+
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut operation = SHFILEOPSTRUCTW {
+        hwnd: HWND(foreground as *mut core::ffi::c_void),
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR::null(),
+        wFunc: FO_DELETE,
+        fFlags: FOF_WANTNUKEWARNING.0 as u16,
+        ..Default::default()
+    };
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result != 0 {
+        return Err(String::from(
+            "Не удалось навсегда удалить выбранные элементы.",
+        ));
+    }
+    if operation.fAnyOperationsAborted.as_bool() {
+        return Ok(());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1801,6 +2006,105 @@ impl eframe::App for MyApp {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.request_repaint_after(Duration::from_millis(500));
+        let ctrl_a = ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::A));
+        let select_all = ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::A));
+        if ctrl_a || select_all {
+            self.selected_items = self
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+            self.selected = self.selected_items.last().cloned();
+            self.selection_anchor = self.selected_items.first().cloned();
+        }
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.clear_selection();
+        }
+        if ui.input(|input| input.key_pressed(egui::Key::F2)) && self.selected_items.len() == 1 {
+            if let Some(path) = self.selected_items.first().cloned() {
+                if let Some(file_name) = path.file_name() {
+                    self.rename_name = file_name.to_string_lossy().into_owned();
+                    self.rename_target = Some(path);
+                    self.rename_focus_pending = true;
+                }
+            }
+        }
+        let delete_down = is_windows_key_down(0x2E);
+        let shift_down =
+            is_windows_key_down(0x10) || is_windows_key_down(0xA0) || is_windows_key_down(0xA1);
+        let active_window = is_app_window_active();
+        if !delete_down {
+            self.shift_delete_armed = false;
+        }
+        let delete_pressed = active_window && delete_down && !self.shift_delete_armed;
+        let permanent_delete = shift_down;
+        if delete_pressed {
+            self.shift_delete_armed = true;
+        }
+        if delete_pressed && !self.selected_items.is_empty() {
+            if permanent_delete {
+                #[cfg(windows)]
+                if let Err(error) = delete_items_permanently_native(&self.selected_items.clone()) {
+                    self.error = Some(error);
+                }
+                #[cfg(not(windows))]
+                for path in self.selected_items.clone() {
+                    if path.is_dir() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                self.clear_selection();
+                if let Some(folder) = self.folder.clone() {
+                    self.open_folder(folder);
+                } else {
+                    self.entries = start_page_entries();
+                    self.sort_entries();
+                }
+            } else {
+                let mut failures = Vec::new();
+                let paths: Vec<PathBuf> = self
+                    .selected_items
+                    .iter()
+                    .filter(|path| !is_drive_root(path))
+                    .cloned()
+                    .collect();
+                let rejected_drives = self
+                    .selected_items
+                    .iter()
+                    .filter(|path| is_drive_root(path))
+                    .map(|path| format!("{}: нельзя удалить диск", path.display()))
+                    .collect::<Vec<_>>();
+                failures.extend(rejected_drives);
+
+                #[cfg(windows)]
+                if let Err(error) = delete_items_to_recycle_bin(&paths) {
+                    failures.push(error);
+                }
+                #[cfg(not(windows))]
+                for path in paths {
+                    let result = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    if let Err(error) = result {
+                        failures.push(format!("{}: {error}", path.display()));
+                    }
+                }
+                self.clear_selection();
+                if let Some(folder) = self.folder.clone() {
+                    self.open_folder(folder);
+                } else {
+                    self.entries = start_page_entries();
+                    self.sort_entries();
+                }
+                if !failures.is_empty() {
+                    self.error = Some(format!("Не удалось удалить:\n{}", failures.join("\n")));
+                }
+            }
+        }
         self.check_folder_changes();
         self.refresh_folder_icon(&ctx);
         self.show_title_bar(ui);
@@ -2167,7 +2471,10 @@ fn drive_volume_name(path: &Path) -> Option<String> {
         )
         .ok()?;
     }
-    let len = name.iter().position(|character| *character == 0).unwrap_or(name.len());
+    let len = name
+        .iter()
+        .position(|character| *character == 0)
+        .unwrap_or(name.len());
     let name = String::from_utf16_lossy(&name[..len]);
     (!name.is_empty()).then_some(name)
 }

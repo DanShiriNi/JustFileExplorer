@@ -74,6 +74,27 @@ pub(crate) fn show_item(_path: &Path, _selection: MenuSelection) -> Result<Optio
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn show_items(
+    paths: &[std::path::PathBuf],
+    selection: MenuSelection,
+) -> Result<Option<Action>, String> {
+    if paths.len() == 1 {
+        return windows::show_item(&paths[0], selection);
+    }
+    windows::show_items(paths, selection)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn show_items(
+    _paths: &[std::path::PathBuf],
+    _selection: MenuSelection,
+) -> Result<Option<Action>, String> {
+    Err(String::from(
+        "Нативные контекстные меню доступны только в Windows.",
+    ))
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn show_folder_background(
     path: &Path,
     selection: MenuSelection,
